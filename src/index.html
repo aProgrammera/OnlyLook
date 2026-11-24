@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OnlyLook</title>
+    <style>
+      html, body, #root { height: 100%; margin: 0; background: #0d0c0c; }
+      #boot { height: 100%; display: grid; place-items: center; color: #c5c9c5; font: 13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; letter-spacing: .02em; }
+      #boot .mark { width: 30px; height: 30px; border: 1px solid #3a3530; border-radius: 50%; position: relative; margin: 0 auto 14px; }
+      #boot .mark::after { content: ""; position: absolute; width: 5px; height: 5px; border-radius: 50%; background: #c8c093; left: 12px; top: 12px; }
+    </style>
+  </head>
+  <body>
+    <div id="root"><div id="boot"><div><div class="mark"></div>OnlyLook</div></div></div></div>
+    <script type="module" src="/main.tsx"></script>
+  </body>
+</html>

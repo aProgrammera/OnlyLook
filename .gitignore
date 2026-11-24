@@ -1,0 +1,10 @@
+node_modules/
+out/
+dist/
+release/
+tmp/
+src-tauri/target/
+**/__pycache__/
+*.pyc
+.DS_Store
+*.log
