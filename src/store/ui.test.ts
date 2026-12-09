@@ -65,3 +65,18 @@ describe('ui store 搜索', () => {
     expect(search).not.toHaveBeenCalled()
   })
 })
+
+describe('ui store 专注模式', () => {
+  it('切换专注模式并恢复到常规布局', () => {
+    useUiStore.getState().setZenMode(false)
+    useUiStore.getState().toggleZenMode()
+    expect(useUiStore.getState().zenMode).toBe(true)
+    useUiStore.getState().toggleZenMode()
+    expect(useUiStore.getState().zenMode).toBe(false)
+    useUiStore.getState().setZenMode(true)
+    expect(useUiStore.getState().zenMode).toBe(true)
+    useUiStore.getState().setZenMode(true)
+    expect(useUiStore.getState().zenMode).toBe(true)
+    useUiStore.getState().setZenMode(false)
+  })
+})

@@ -34,6 +34,7 @@ export default function App() {
   const mode = useUiStore((state) => state.mode)
   const theme = useUiStore((state) => state.theme)
   const sidebarOpen = useUiStore((state) => state.sidebarOpen)
+  const zenMode = useUiStore((state) => state.zenMode)
   const activeTabId = useEditorStore((state) => state.activeTabId)
   const tabs = useEditorStore((state) => state.tabs)
   const [dragging, setDragging] = useState(false)
@@ -47,7 +48,15 @@ export default function App() {
   }, [theme])
 
   useEffect(() => {
+    // 专注模式是给代码用的；切到 Git 视图或关掉工作区就恢复常规布局。
+    if ((mode !== 'code' || !workspace) && useUiStore.getState().zenMode) {
+      useUiStore.getState().setZenMode(false)
+    }
+  }, [mode, workspace])
+
+  useEffect(() => {
     if (mode !== 'code') return
+    // SAFETY: 只在探测 Safari 的可选空闲回调，两个成员都声明为可选，缺了就走 setTimeout。
     const idle = (
       window as unknown as {
         requestIdleCallback?: (cb: () => void, options?: { timeout: number }) => number
@@ -187,6 +196,15 @@ export default function App() {
       const lower = key.toLowerCase()
       const ui = useUiStore.getState()
       const editor = useEditorStore.getState()
+
+      if (
+        (isMac && event.altKey && event.metaKey && !event.shiftKey && lower === 'f') ||
+        (!isMac && event.ctrlKey && event.shiftKey && key === 'F11')
+      ) {
+        event.preventDefault()
+        if (workspace) ui.toggleZenMode()
+        return
+      }
 
       if ((event.shiftKey && key === 'F12') || (event.altKey && key === 'F7')) {
         event.preventDefault()
@@ -354,6 +372,9 @@ export default function App() {
         } else if (ui.references.open) {
           event.preventDefault()
           ui.closeReferences()
+        } else if (ui.zenMode) {
+          event.preventDefault()
+          ui.setZenMode(false)
         }
       }
     }
@@ -362,8 +383,8 @@ export default function App() {
   }, [])
 
   return (
-    <div className="app">
-      <TitleBar />
+    <div className={zenMode ? 'app zen' : 'app'}>
+      {zenMode ? null : <TitleBar />}
       {!bootstrapped ? (
         <div className="boot-screen">
           <div className="welcome-mark" aria-hidden="true">
@@ -374,8 +395,8 @@ export default function App() {
         </div>
       ) : workspace ? (
         <div className="app-body">
-          <ActivityRail />
-          {mode === 'code' && sidebarOpen ? <Sidebar /> : null}
+          {zenMode ? null : <ActivityRail />}
+          {mode === 'code' && sidebarOpen && !zenMode ? <Sidebar /> : null}
           <main className="main-area">
             {mode === 'code' ? (
               <CodeView />
@@ -389,7 +410,7 @@ export default function App() {
       ) : (
         <Welcome />
       )}
-      {workspace ? <StatusBar /> : null}
+      {workspace && !zenMode ? <StatusBar /> : null}
       <CommandPalette />
       <SearchOverlay />
       <ShortcutsOverlay />

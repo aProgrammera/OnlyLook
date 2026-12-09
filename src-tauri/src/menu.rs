@@ -77,6 +77,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     )?;
 
     let toggle_sidebar = command_item(&handle, "toggle-sidebar", "显示/隐藏侧栏")?;
+    let toggle_zen = command_item(&handle, "toggle-zen", "专注模式")?;
     let show_code = command_item(&handle, "show-code", "打开代码视图")?;
     let toggle_theme = command_item(&handle, "toggle-theme", "切换日间/夜间主题")?;
     let toggle_wrap = command_item(&handle, "toggle-word-wrap", "自动换行")?;
@@ -94,6 +95,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         true,
         &[
             &toggle_sidebar,
+            &toggle_zen,
             &show_code,
             &toggle_theme,
             &toggle_wrap,
@@ -210,6 +212,7 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             "open-folder" => "open-folder",
             "close-tab" => "close-tab",
             "toggle-sidebar" => "toggle-sidebar",
+            "toggle-zen" => "toggle-zen",
             "show-code" => "show-code",
             "toggle-theme" => "toggle-theme",
             "toggle-word-wrap" => "toggle-word-wrap",

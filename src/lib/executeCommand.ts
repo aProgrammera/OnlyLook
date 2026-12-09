@@ -74,6 +74,9 @@ export function executeCommand(command: string, payload?: unknown): void {
     case 'toggle-sidebar':
       ui.toggleSidebar()
       break
+    case 'toggle-zen':
+      if (workspace.workspace) ui.toggleZenMode()
+      break
     case 'toggle-theme':
       ui.toggleTheme()
       break

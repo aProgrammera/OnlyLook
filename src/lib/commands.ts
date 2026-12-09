@@ -1,5 +1,5 @@
 import type { CommandDescriptor } from '@shared/types'
-import { revealLabel } from './platform'
+import { isMac, revealLabel } from './platform'
 
 export const COMMANDS: CommandDescriptor[] = [
   {
@@ -188,6 +188,14 @@ export const COMMANDS: CommandDescriptor[] = [
     shortcut: '⌘0',
     keywords: 'zoom font reset',
     when: 'always'
+  },
+  {
+    id: 'toggle-zen',
+    title: '专注模式',
+    category: '视图',
+    shortcut: isMac ? '⌥⌘F' : 'Ctrl+Shift+F11',
+    keywords: 'zen focus distraction free fullscreen 禅模式 专注 全屏',
+    when: 'workspace'
   },
   {
     id: 'show-shortcuts',

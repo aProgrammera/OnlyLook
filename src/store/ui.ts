@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import type { AppMode, GitCommit, SearchMatch, SearchOptions, SearchResult } from '@shared/types'
 import { api } from '@/lib/api'
 import { loadJson, saveJson } from '@/lib/persist'
@@ -68,6 +69,8 @@ interface UiState {
   mode: AppMode
   theme: Theme
   sidebarOpen: boolean
+  /// 专注模式：只留代码，藏起标题栏、侧栏、标签栏和状态栏，并进入全屏。
+  zenMode: boolean
   sidebarWidth: number
   paletteOpen: boolean
   paletteMode: PaletteMode
@@ -82,6 +85,8 @@ interface UiState {
   contextMenu: { x: number; y: number; items: ContextMenuItem[] } | null
   toasts: Toast[]
   setMode: (mode: AppMode) => void
+  toggleZenMode: () => void
+  setZenMode: (zen: boolean) => void
   toggleTheme: () => void
   toggleSidebar: () => void
   setSidebarWidth: (width: number) => void
@@ -119,11 +124,33 @@ const savedSearch = loadJson<Partial<SearchState>>('glance:searchOptions', {})
 
 let searchRequestId = 0
 let toastId = 0
+// 进专注模式前窗口本来就是全屏的话，退出时不要把它踢出全屏。
+let zenWasFullscreen = false
+
+function syncWindowFullscreen(next: boolean): void {
+  try {
+    const window = getCurrentWindow()
+    if (next) {
+      void window
+        .isFullscreen()
+        .then((fullscreen) => {
+          zenWasFullscreen = fullscreen
+          if (!fullscreen) return window.setFullscreen(true)
+        })
+        .catch(() => undefined)
+    } else if (!zenWasFullscreen) {
+      void window.setFullscreen(false).catch(() => undefined)
+    }
+  } catch {
+    // 测试环境没有 Tauri 窗口对象。
+  }
+}
 
 export const useUiStore = create<UiState>((set, get) => ({
   mode: 'code',
   theme: loadTheme(),
   sidebarOpen: true,
+  zenMode: false,
   sidebarWidth: Math.min(440, Math.max(220, savedWidth)),
   paletteOpen: false,
   paletteMode: 'files',
@@ -167,6 +194,17 @@ export const useUiStore = create<UiState>((set, get) => ({
   contextMenu: null,
   toasts: [],
   setMode: (mode) => set({ mode, searchOpen: false }),
+  toggleZenMode: () => {
+    const zen = !get().zenMode
+    set({ zenMode: zen })
+    syncWindowFullscreen(zen)
+    if (zen) get().showToast('专注模式：Esc 退出', 'info')
+  },
+  setZenMode: (zen) => {
+    if (get().zenMode === zen) return
+    set({ zenMode: zen })
+    syncWindowFullscreen(zen)
+  },
   toggleTheme: () => {
     const theme: Theme = get().theme === 'dark' ? 'light' : 'dark'
     applyTheme(theme)
