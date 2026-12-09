@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,7 +143,8 @@ pub struct ReferenceResult {
 pub struct SymbolInfo {
     pub name: String,
     pub kind: String,
-    pub file: String,
+    /// 同一个文件的符号共用一份路径，避免每个符号各存一份字符串。
+    pub file: Arc<str>,
     pub line: u32,
     pub column: u32,
     pub end_line: u32,

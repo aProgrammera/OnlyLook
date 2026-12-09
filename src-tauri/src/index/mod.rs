@@ -271,12 +271,20 @@ pub fn start_indexing(
                 if state.generation != generation {
                     return;
                 }
-                for record in reused.into_iter().chain(parsed_records) {
-                    // 必须先写缓存再入索引：insert_record 会清空 parsed.symbols。
+                for record in reused {
+                    // 缓存读回的记录已经带着符号表，直接装进索引。
                     if let Some(writer) = writer.as_mut() {
                         writer.write(&record);
                     }
-                    add_record(&mut state, record);
+                    insert_prebuilt(&mut state, record);
+                }
+                for mut record in parsed_records {
+                    record.symbols = build_symbols(&record);
+                    record.parsed.symbols = Vec::new();
+                    if let Some(writer) = writer.as_mut() {
+                        writer.write(&record);
+                    }
+                    insert_prebuilt(&mut state, record);
                 }
                 done += batch.len();
                 state.status.files_done = done.min(state.status.files_total);
@@ -327,7 +335,7 @@ fn take_cached(
                 path: path.clone(),
                 mtime_ms: entry.mtime_ms,
                 size: entry.size,
-                symbols: Vec::new(),
+                symbols: entry.symbols,
                 parsed: entry.parsed,
             });
         } else {
@@ -345,11 +353,11 @@ fn base_name(path: &str) -> String {
         .to_lowercase()
 }
 
-fn symbol_info(record: &FileRecord, symbol: &types::ParsedSymbol) -> SymbolInfo {
+fn symbol_info(record: &FileRecord, file: &Arc<str>, symbol: &types::ParsedSymbol) -> SymbolInfo {
     SymbolInfo {
         name: symbol.name.clone(),
         kind: symbol.kind.clone(),
-        file: record.path.clone(),
+        file: Arc::clone(file),
         line: symbol.line,
         column: symbol.column,
         end_line: symbol.end_line,
@@ -363,29 +371,42 @@ fn symbol_info(record: &FileRecord, symbol: &types::ParsedSymbol) -> SymbolInfo 
     }
 }
 
-fn add_record(state: &mut IndexState, record: FileRecord) {
-    remove_files(state, [record.path.clone()]);
-    insert_record(state, record);
+/// 解析结果转成符号表项；同一个文件的路径只分配一次。
+fn build_symbols(record: &FileRecord) -> Vec<Arc<SymbolInfo>> {
+    let file: Arc<str> = Arc::from(record.path.as_str());
+    record
+        .parsed
+        .symbols
+        .iter()
+        .map(|symbol| Arc::new(symbol_info(record, &file, symbol)))
+        .collect()
 }
 
 /// 调用方保证这个路径此刻不在索引里：初次建索引，或者已经批量摘除过。
-fn insert_record(state: &mut IndexState, mut record: FileRecord) {
+fn insert_record(state: &mut IndexState, record: FileRecord) {
+    let mut record = record;
+    record.symbols = build_symbols(&record);
+    record.parsed.symbols = Vec::new();
+    insert_prebuilt(state, record);
+}
+
+/// record.symbols 必须已经建好、parsed.symbols 已经清空。
+/// 初次解析和缓存读回都走这里，缓存因此不必再逐字段克隆一遍符号。
+fn insert_prebuilt(state: &mut IndexState, mut record: FileRecord) {
     let base = base_name(&record.path);
     state
         .by_base
         .entry(base)
         .or_default()
         .push(record.path.clone());
-    let mut symbols: Vec<Arc<SymbolInfo>> = Vec::with_capacity(record.parsed.symbols.len());
-    for symbol in &record.parsed.symbols {
-        let info = Arc::new(symbol_info(&record, symbol));
+    let symbols = std::mem::take(&mut record.symbols);
+    for info in &symbols {
         state
             .by_name
             .entry(info.name.clone())
             .or_default()
-            .push(Arc::clone(&info));
-        state.all.push(Arc::clone(&info));
-        symbols.push(info);
+            .push(Arc::clone(info));
+        state.all.push(Arc::clone(info));
     }
     for (name, parents) in &record.parsed.relations {
         let Some(symbol) = symbols
@@ -431,8 +452,6 @@ fn insert_record(state: &mut IndexState, mut record: FileRecord) {
             .collect()
     };
     record.parsed.calls = distinct;
-    // 符号字符串已经进了 SymbolInfo，ParsedSymbol 再留一份就是整份副本。
-    record.parsed.symbols = Vec::new();
     record.symbols = symbols;
     state.files.insert(record.path.clone(), record);
 }
@@ -739,7 +758,7 @@ fn container_named(container: Option<&str>, name: &str) -> bool {
 /// 跳转高亮落在名字上，而不是整段方法体。
 fn location(symbol: &SymbolInfo) -> SymbolLocation {
     SymbolLocation {
-        file: symbol.file.clone(),
+        file: symbol.file.to_string(),
         line: symbol.line,
         column: symbol.column,
         end_line: symbol.line,
@@ -1077,7 +1096,7 @@ fn visible_types<'a>(state: &'a IndexState, type_name: &str, from_file: &str) ->
                 let imported: Vec<&SymbolInfo> = symbols
                     .iter()
                     .map(|symbol| symbol.as_ref())
-                    .filter(|symbol| symbol.file == target && is_type_kind(&symbol.kind))
+                    .filter(|symbol| symbol.file.as_ref() == target && is_type_kind(&symbol.kind))
                     .collect();
                 if !imported.is_empty() {
                     return imported;
@@ -1360,7 +1379,7 @@ fn type_named<'a>(state: &'a IndexState, file: &str, name: &str) -> Option<&'a S
     if let Some(local) = state.by_name.get(name).and_then(|symbols| {
         symbols
             .iter()
-            .find(|symbol| symbol.file == file && is_type_kind(&symbol.kind))
+            .find(|symbol| symbol.file.as_ref() == file && is_type_kind(&symbol.kind))
     }) {
         return Some(local);
     }
@@ -1404,7 +1423,7 @@ pub fn type_hierarchy(state: &IndexState, req: &DefinitionRequest) -> TypeHierar
     while index < queue.len() && supers.len() < 24 {
         let (file, name) = queue[index].clone();
         index += 1;
-        let Some(record) = state.files.get(&file) else {
+        let Some(record) = state.files.get(file.as_ref()) else {
             continue;
         };
         let Some((_, parents)) = record.parsed.relations.iter().find(|(item, _)| item == &name) else {
@@ -1423,7 +1442,7 @@ pub fn type_hierarchy(state: &IndexState, req: &DefinitionRequest) -> TypeHierar
     }
     let package = state
         .files
-        .get(&origin.file)
+        .get(origin.file.as_ref())
         .and_then(|record| record.parsed.package_name.clone());
     let mut subs: Vec<SymbolLocation> = state
         .subtypes
@@ -2096,7 +2115,7 @@ mod tests {
         fs::remove_dir_all(dir.join("src/b")).unwrap();
         apply(&mut state, &dir, &["src/b", "src/b/inner/Y.java"]);
         assert_eq!(state.files.len(), 1);
-        assert!(state.all.iter().all(|symbol| symbol.file == "src/c/Z.java"));
+        assert!(state.all.iter().all(|symbol| symbol.file.as_ref() == "src/c/Z.java"));
         assert_eq!(*state.all_files, vec!["src/c/Z.java"]);
         assert_consistent(&state);
 
@@ -2336,6 +2355,7 @@ mod tests {
             cache::CachedFile {
                 mtime_ms: mtime,
                 size,
+                symbols: Vec::new(),
                 parsed: parsed.clone(),
             },
         );
@@ -2351,6 +2371,7 @@ mod tests {
             cache::CachedFile {
                 mtime_ms: mtime - 5000.0,
                 size,
+                symbols: Vec::new(),
                 parsed,
             },
         );
@@ -2626,14 +2647,14 @@ mod tests {
 
     fn assert_consistent(state: &IndexState) {
         for symbol in &state.all {
-            assert!(state.files.contains_key(&symbol.file), "悬空符号 {}", symbol.id());
+            assert!(state.files.contains_key(symbol.file.as_ref()), "悬空符号 {}", symbol.id());
         }
         let mut listed = 0;
         for (name, symbols) in &state.by_name {
             assert!(!symbols.is_empty(), "空的名字桶 {name}");
             for symbol in symbols {
                 assert_eq!(&symbol.name, name);
-                assert!(state.files.contains_key(&symbol.file), "名字桶里的悬空符号 {}", symbol.id());
+                assert!(state.files.contains_key(symbol.file.as_ref()), "名字桶里的悬空符号 {}", symbol.id());
             }
             listed += symbols.len();
         }
@@ -2684,11 +2705,13 @@ mod tests {
         let cache_path = std::env::temp_dir().join(format!("glance-bench-index-{}.bin", std::process::id()));
         let mut writer = cache::Writer::create(&cache_path, &root);
         for batch in candidates.chunks(96) {
-            for record in parse_batch(&root, batch) {
+            for mut record in parse_batch(&root, batch) {
+                record.symbols = build_symbols(&record);
+                record.parsed.symbols = Vec::new();
                 if let Some(writer) = writer.as_mut() {
                     writer.write(&record);
                 }
-                add_record(&mut state, record);
+                insert_prebuilt(&mut state, record);
             }
         }
         if let Some(writer) = writer {
@@ -2712,13 +2735,13 @@ mod tests {
         let mut reused = 0usize;
         for (path, entry) in cached {
             reused += 1;
-            add_record(
+            insert_prebuilt(
                 &mut warm,
                 FileRecord {
                     path,
                     mtime_ms: entry.mtime_ms,
                     size: entry.size,
-                    symbols: Vec::new(),
+                    symbols: entry.symbols,
                     parsed: entry.parsed,
                 },
             );

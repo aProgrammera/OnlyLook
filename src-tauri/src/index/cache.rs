@@ -3,16 +3,18 @@
 //! 只缓存解析结果（[ParsedFile]），内存里的符号表照常重建。格式是带版本号的
 //! 紧凑二进制，读的时候对每个长度都做越界检查，坏文件只会让缓存整体作废。
 
-use super::types::{ParsedFile, ParsedImport, ParsedSymbol};
+use super::types::{ParsedFile, ParsedImport};
 use super::FileRecord;
+use crate::types::SymbolInfo;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// 改了解析器语义或下面的格式就必须加一，否则旧缓存会喂出过期符号。
 /// 发布版本的缓存另外按 CARGO_PKG_VERSION 区分，升级后自然失效。
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 const MAGIC: &[u8; 10] = b"GLANCEIDX\0";
 /// 缓存只用来省时间，读一个畸形的超大文件不值得把内存撑爆。
 const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -20,6 +22,9 @@ const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct CachedFile {
     pub mtime_ms: f64,
     pub size: u64,
+    /// 符号表已经建好，读回时直接装进索引，不再逐字段重新克隆。
+    pub symbols: Vec<Arc<SymbolInfo>>,
+    /// 只带 imports / relations / calls / language / package，symbols 为空。
     pub parsed: ParsedFile,
 }
 
@@ -197,19 +202,6 @@ fn write_record(buffer: &mut Vec<u8>, record: &FileRecord) {
         buffer.push(import.is_static as u8);
         buffer.push(import.is_namespace as u8);
     }
-    put_u32(buffer, parsed.symbols.len() as u32);
-    for symbol in &parsed.symbols {
-        put_str(buffer, &symbol.name);
-        put_str(buffer, &symbol.kind);
-        put_u32(buffer, symbol.line);
-        put_u32(buffer, symbol.column);
-        put_u32(buffer, symbol.end_line);
-        put_u32(buffer, symbol.end_column);
-        put_opt_str(buffer, symbol.container.as_deref());
-        put_str(buffer, &symbol.signature);
-        put_opt_str(buffer, symbol.doc.as_deref());
-        put_u32(buffer, symbol.depth);
-    }
     put_u32(buffer, parsed.relations.len() as u32);
     for (name, parents) in &parsed.relations {
         put_str(buffer, name);
@@ -222,6 +214,19 @@ fn write_record(buffer: &mut Vec<u8>, record: &FileRecord) {
     for (line, name) in &parsed.calls {
         put_u32(buffer, *line);
         put_str(buffer, name);
+    }
+    put_u32(buffer, record.symbols.len() as u32);
+    for symbol in &record.symbols {
+        put_str(buffer, &symbol.name);
+        put_str(buffer, &symbol.kind);
+        put_u32(buffer, symbol.line);
+        put_u32(buffer, symbol.column);
+        put_u32(buffer, symbol.end_line);
+        put_u32(buffer, symbol.end_column);
+        put_opt_str(buffer, symbol.container.as_deref());
+        put_str(buffer, &symbol.signature);
+        put_opt_str(buffer, symbol.doc.as_deref());
+        put_u32(buffer, symbol.depth);
     }
 }
 
@@ -327,22 +332,6 @@ fn read_record(reader: &mut Reader) -> Option<(String, CachedFile)> {
             is_namespace,
         });
     }
-    let symbol_count = reader.count()?;
-    let mut symbols = Vec::with_capacity(symbol_count);
-    for _ in 0..symbol_count {
-        symbols.push(ParsedSymbol {
-            name: reader.string()?,
-            kind: reader.string()?,
-            line: reader.u32()?,
-            column: reader.u32()?,
-            end_line: reader.u32()?,
-            end_column: reader.u32()?,
-            container: reader.opt_string()?,
-            signature: reader.string()?,
-            doc: reader.opt_string()?,
-            depth: reader.u32()?,
-        });
-    }
     let relation_count = reader.count()?;
     let mut relations = Vec::with_capacity(relation_count);
     for _ in 0..relation_count {
@@ -359,16 +348,37 @@ fn read_record(reader: &mut Reader) -> Option<(String, CachedFile)> {
     for _ in 0..call_count {
         calls.push((reader.u32()?, reader.string()?));
     }
+    let file: Arc<str> = Arc::from(path.as_str());
+    let symbol_count = reader.count()?;
+    let mut symbols = Vec::with_capacity(symbol_count);
+    for _ in 0..symbol_count {
+        symbols.push(Arc::new(SymbolInfo {
+            name: reader.string()?,
+            kind: reader.string()?,
+            file: Arc::clone(&file),
+            line: reader.u32()?,
+            column: reader.u32()?,
+            end_line: reader.u32()?,
+            end_column: reader.u32()?,
+            container: reader.opt_string()?,
+            signature: reader.string()?,
+            doc: reader.opt_string()?,
+            language: language.clone(),
+            package_name: package_name.clone(),
+            depth: reader.u32()?,
+        }));
+    }
     Some((
         path,
         CachedFile {
             mtime_ms,
             size,
+            symbols,
             parsed: ParsedFile {
                 language,
                 package_name,
                 imports,
-                symbols,
+                symbols: Vec::new(),
                 relations,
                 calls,
             },
@@ -386,7 +396,6 @@ mod tests {
             path: "src/CostService.java".into(),
             mtime_ms: 1_700_000_000_123.0,
             size: 4096,
-            symbols: Vec::new(),
             parsed: ParsedFile {
                 language: "java".into(),
                 package_name: Some("com.example.cost".into()),
@@ -397,21 +406,25 @@ mod tests {
                     is_static: true,
                     is_namespace: false,
                 }],
-                symbols: vec![ParsedSymbol {
-                    name: "calculate".into(),
-                    kind: "method".into(),
-                    line: 12,
-                    column: 5,
-                    end_line: 30,
-                    end_column: 6,
-                    container: Some("CostService".into()),
-                    signature: "BigDecimal calculate(Long id)".into(),
-                    doc: Some("计算成本".into()),
-                    depth: 1,
-                }],
+                symbols: Vec::new(),
                 relations: vec![("CostService".into(), vec!["BaseService".into()])],
                 calls: vec![(13, "mapper.selectById".into())],
             },
+            symbols: vec![Arc::new(SymbolInfo {
+                name: "calculate".into(),
+                kind: "method".into(),
+                file: Arc::from("src/CostService.java"),
+                line: 12,
+                column: 5,
+                end_line: 30,
+                end_column: 6,
+                container: Some("CostService".into()),
+                signature: "BigDecimal calculate(Long id)".into(),
+                doc: Some("计算成本".into()),
+                language: "java".into(),
+                package_name: Some("com.example.cost".into()),
+                depth: 1,
+            })],
         }
     }
 
@@ -448,7 +461,8 @@ mod tests {
         assert_eq!(cached.parsed.language, "java");
         assert_eq!(cached.parsed.package_name.as_deref(), Some("com.example.cost"));
         assert!(cached.parsed.imports[0].is_static);
-        let symbol = &cached.parsed.symbols[0];
+        assert!(cached.parsed.symbols.is_empty());
+        let symbol = &cached.symbols[0];
         assert_eq!((symbol.line, symbol.column, symbol.end_line), (12, 5, 30));
         assert_eq!(symbol.doc.as_deref(), Some("计算成本"));
         assert_eq!(cached.parsed.relations[0].1, vec!["BaseService".to_string()]);
