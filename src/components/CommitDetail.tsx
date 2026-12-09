@@ -179,7 +179,7 @@ export function CommitDetail() {
           diff={diff}
           loading={diffLoading}
           onOpen={
-            selectedFile && repo
+            selectedFile && selectedFile.status !== 'D' && repo
               ? () => {
                   setMode('code')
                   openFileAtRevision(repo, detail.hash, selectedFile.path, 1)

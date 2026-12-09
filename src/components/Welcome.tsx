@@ -14,7 +14,7 @@ export function Welcome() {
           <span />
         </div>
         <h1 className="welcome-title">OnlyLook</h1>
-        <p className="welcome-subtitle">看代码，看历史，看数据。</p>
+        <p className="welcome-subtitle">看代码，看历史。</p>
 
         <div className="welcome-actions">
           <button className="primary-button" onClick={() => void chooseWorkspaceWithSync()}>

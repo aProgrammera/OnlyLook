@@ -1,6 +1,6 @@
 use std::process::Command;
 
-/// 主程序是图形界面。Windows 会给它拉起的每个控制台程序（git、python）单独开一个窗口。
+/// 主程序是图形界面。Windows 会给它拉起的每个控制台程序（git）单独开一个窗口。
 pub fn quiet(command: &mut Command) {
     #[cfg(target_os = "windows")]
     {

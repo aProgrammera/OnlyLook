@@ -5,7 +5,7 @@ import { useEditorStore } from '@/store/editor'
 import { useUiStore } from '@/store/ui'
 import { useGitStore } from '@/store/git'
 import { api } from '@/lib/api'
-import { basename } from '@/lib/path'
+import { absoluteForClipboard, basename } from '@/lib/path'
 import { formatShortcut, revealLabel } from '@/lib/platform'
 
 export function TabBar() {
@@ -30,10 +30,10 @@ export function TabBar() {
 
   if (!tabs.length) return null
 
-  const copyPath = async (path: string) => {
+  const copyPath = async (path: string, message = '路径已复制') => {
     try {
       await navigator.clipboard.writeText(path)
-      showToast('路径已复制', 'success')
+      showToast(message, 'success')
     } catch {
       showToast('复制失败', 'error')
     }
@@ -81,7 +81,11 @@ export function TabBar() {
                   { label: '关闭全部', action: () => closeAllTabs() },
                   { separator: true },
                   { label: '固定标签页', disabled: tab.pinned, action: () => pinTab(tab.id) },
-                  { label: '复制路径', action: () => void copyPath(tab.path) },
+                  { label: '复制相对路径', action: () => void copyPath(tab.path) },
+                  {
+                    label: '复制绝对路径',
+                    action: () => void copyPath(absoluteForClipboard(tab.path), '绝对路径已复制')
+                  },
                   { label: revealLabel, action: () => void api.workspace.reveal(tab.path) },
                   ...(tab.revision
                     ? []

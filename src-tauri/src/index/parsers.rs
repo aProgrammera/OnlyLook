@@ -88,18 +88,123 @@ fn is_comment_line(line: &str) -> bool {
         || trimmed.starts_with('#')
 }
 
+/// 去掉行尾的 // 注释（引号里的不算），好让 `void run() { // 说明` 这样的声明行能被匹配。
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(open) => {
+                if byte == b'\\' {
+                    index += 1;
+                } else if byte == open {
+                    quote = None;
+                }
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                    return line[..index].trim_end();
+                }
+            }
+        }
+        index += 1;
+    }
+    line
+}
+
+/// 参数列表之后，声明可能还隔着 `throws X` 和单独一行的 `{`；返回声明的最后一行。
+fn declaration_tail(lines: &[&str], from: usize) -> usize {
+    let mut last = from;
+    let mut in_throws = false;
+    for _ in 0..4 {
+        let Some(next) = next_code_line(lines, last) else {
+            break;
+        };
+        let text = strip_line_comment(lines[next]).trim();
+        let starts_throws = text.starts_with("throws ");
+        if !(text.starts_with('{') || text.starts_with(';') || starts_throws || in_throws) {
+            break;
+        }
+        last = next;
+        if text.contains('{') || text.ends_with(';') {
+            break;
+        }
+        in_throws = starts_throws || in_throws;
+    }
+    last
+}
+
+/// 圆括号的净增量，忽略双引号字符串里的括号。
+fn paren_balance(text: &str) -> i32 {
+    let mut balance = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' => balance += 1,
+            ')' => balance -= 1,
+            _ => {}
+        }
+    }
+    balance
+}
+
+/// 参数列表跨行的方法声明（Spring 控制器里很常见）：把续行接到首行后面，让单行正则也能匹配。
+/// 只处理以访问修饰符等开头、括号在首行没有闭合的行，字段初始化和普通调用不会被当成声明。
+/// 返回拼好的文本和声明结束所在的行。
+fn join_declaration(lines: &[&str], index: usize) -> Option<(String, usize)> {
+    const MODIFIERS: [&str; 9] = [
+        "public ", "protected ", "private ", "static ", "abstract ", "default ", "synchronized ",
+        "final ", "native ",
+    ];
+    let first = strip_line_comment(lines[index]);
+    let trimmed = first.trim_start();
+    if !MODIFIERS.iter().any(|modifier| trimmed.starts_with(modifier)) {
+        return None;
+    }
+    let paren = first.find('(')?;
+    if first[..paren].contains('=') {
+        return None;
+    }
+    let mut depth = paren_balance(first);
+    if depth <= 0 {
+        return None;
+    }
+    let mut joined = first.to_string();
+    for (last, next) in lines.iter().enumerate().skip(index + 1).take(12) {
+        let code = strip_line_comment(next);
+        joined.push(' ');
+        joined.push_str(code.trim());
+        depth += paren_balance(code);
+        if depth <= 0 {
+            return Some((joined, last));
+        }
+    }
+    None
+}
+
 fn line_is_code(line: &str) -> bool {
     let trimmed = line.trim();
     !trimmed.is_empty() && !is_comment_line(line)
 }
 
 fn next_code_line(lines: &[&str], from: usize) -> Option<usize> {
-    for i in from + 1..lines.len().min(from + 4) {
-        if !lines[i].trim().is_empty() {
-            return Some(i);
-        }
-    }
-    None
+    (from + 1..lines.len().min(from + 4)).find(|index| !lines[*index].trim().is_empty())
 }
 
 fn find_block_end(lines: &[&str], start: usize, start_byte: usize) -> usize {
@@ -107,8 +212,8 @@ fn find_block_end(lines: &[&str], start: usize, start_byte: usize) -> usize {
     let mut opened = false;
     let mut in_block_comment = false;
     let mut in_string: Option<char> = None;
-    for i in start..lines.len() {
-        let line = lines[i];
+    for (i, line) in lines.iter().enumerate().skip(start) {
+        let line = *line;
         let begin = if i == start {
             start_byte.min(line.len())
         } else {
@@ -245,7 +350,8 @@ fn extract_python_docstring(lines: &[&str], decl_idx: usize, decl_indent: usize)
         } else {
             return None;
         };
-        if trimmed.len() > 3 && trimmed.ends_with(quote) {
+        // 至少要容得下开头和结尾两组引号；`""""` 这种 4 个引号的行不能当成单行文档串。
+        if trimmed.len() >= 6 && trimmed.ends_with(quote) {
             return Some(trimmed[3..trimmed.len() - 3].trim().to_string()).filter(|value| !value.is_empty());
         }
         let mut parts = vec![trimmed[3..].to_string()];
@@ -394,12 +500,16 @@ fn collect_calls(text: &str) -> Vec<(u32, String)> {
         if byte == b'"' || byte == b'\'' || byte == b'`' {
             index += 1;
             while index < bytes.len() && bytes[index] != byte && bytes[index] != b'\n' {
-                if bytes[index] == b'\\' {
+                // 反斜杠后面如果就是换行，不能把换行一起吞掉，否则后面的行号都会少算。
+                if bytes[index] == b'\\' && bytes.get(index + 1).is_some_and(|next| *next != b'\n') {
                     index += 1;
                 }
                 index += 1;
             }
-            index += 1;
+            // 引号没闭合时停在换行上（`don't`、Rust 的 `'a` 生命周期），换行留给外层循环计数。
+            if index < bytes.len() && bytes[index] == byte {
+                index += 1;
+            }
             continue;
         }
         if byte >= 128 {
@@ -580,7 +690,7 @@ fn parse_java(_path: &str, lines: &[&str], language: &str) -> ParsedFile {
         }
         if let Some(caps) = JAVA_IMPORT.captures(line) {
             let full = caps[2].to_string();
-            let name = full.split('.').last().unwrap_or(&full).to_string();
+            let name = full.split('.').next_back().unwrap_or(&full).to_string();
             imports.push(ParsedImport {
                 name,
                 from: full,
@@ -619,7 +729,17 @@ fn parse_java(_path: &str, lines: &[&str], language: &str) -> ParsedFile {
         if ["return ", "new ", "throw ", "else "].iter().any(|prefix| trimmed.starts_with(prefix)) || trimmed.contains("->") {
             continue;
         }
-        if let Some(caps) = JAVA_METHOD.captures(line) {
+        let code = strip_line_comment(line);
+        let joined = if JAVA_METHOD.is_match(code) {
+            None
+        } else {
+            join_declaration(lines, index)
+        };
+        let (head, head_last) = match &joined {
+            Some((text, last)) => (text.as_str(), *last),
+            None => (code, index),
+        };
+        if let Some(caps) = JAVA_METHOD.captures(head) {
             let return_type = caps[1].trim();
             let name = &caps[2];
             // void 是合法返回类型，不属于需要排除的控制关键字。
@@ -632,16 +752,13 @@ fn parse_java(_path: &str, lines: &[&str], language: &str) -> ParsedFile {
             {
                 let name_byte = caps.get(2).unwrap().start();
                 let body = caps.get(4).map(|m| m.as_str()).unwrap_or("");
-                let mut brace_line = index;
-                if body.is_empty() {
-                    if let Some(next) = next_code_line(lines, index) {
-                        if lines[next].trim_start().starts_with('{') || lines[next].trim_start().starts_with(';') {
-                            brace_line = next;
-                        }
-                    }
-                }
+                let brace_line = if body.is_empty() {
+                    declaration_tail(lines, head_last)
+                } else {
+                    head_last
+                };
                 let has_body = lines[brace_line].contains('{') || body.starts_with('{');
-                let end_line = if has_body { find_block_end(lines, brace_line, 0) } else { index };
+                let end_line = if has_body { find_block_end(lines, brace_line, 0) } else { head_last };
                 add_symbol(
                     &mut symbols,
                     name,
@@ -650,13 +767,13 @@ fn parse_java(_path: &str, lines: &[&str], language: &str) -> ParsedFile {
                     column_at(line, name_byte),
                     end_line as u32 + 1,
                     lines[end_line].encode_utf16().count() as u32 + 1,
-                    declaration_signature(line, caps.get(4)),
+                    declaration_signature(head, caps.get(4)),
                     extract_doc(lines, index, false),
                 );
                 continue;
             }
         }
-        if let Some(caps) = JAVA_CTOR.captures(line) {
+        if let Some(caps) = JAVA_CTOR.captures(code) {
             let name = &caps[1];
             if symbols.iter().any(|symbol| is_type_kind(&symbol.kind) && symbol.name == name) && !is_control(name) {
                 let name_byte = caps.get(1).unwrap().start();
@@ -860,6 +977,8 @@ static TS_METHOD: LazyLock<Regex> = LazyLock::new(|| {
 });
 static IMPORT_ALIAS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$").unwrap());
+static SIMPLE_IDENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap());
 
 fn push_named_imports(imports: &mut Vec<ParsedImport>, from: &str, names: &str) {
     for part in names.split(',') {
@@ -875,7 +994,7 @@ fn push_named_imports(imports: &mut Vec<ParsedImport>, from: &str, names: &str) 
                 is_static: false,
                 is_namespace: false,
             });
-        } else if Regex::new(r"^[A-Za-z_$][\w$]*$").unwrap().is_match(bit) {
+        } else if SIMPLE_IDENT.is_match(bit) {
             imports.push(ParsedImport {
                 name: bit.to_string(),
                 from: from.to_string(),
@@ -921,7 +1040,7 @@ fn parse_typescript(path: &str, lines: &[&str], language: &str) -> ParsedFile {
             &joined
         } else {
             index += 1;
-            *line
+            line
         };
         if let Some(caps) = TS_IMPORT.captures(statement) {
             let from = caps[5].to_string();
@@ -1152,6 +1271,10 @@ static PY_CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\s*)class\s+(
 static PY_DEF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)").unwrap());
 static PY_CONST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^([A-Z][A-Z0-9_]*)\s*=").unwrap());
+static PY_ALIAS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$").unwrap());
+static PY_DOTTED_ALIAS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([\w.]+)\s+as\s+([A-Za-z_]\w*)$").unwrap());
 
 fn parse_python(_path: &str, lines: &[&str]) -> ParsedFile {
     let mut symbols = Vec::new();
@@ -1164,7 +1287,7 @@ fn parse_python(_path: &str, lines: &[&str]) -> ParsedFile {
                 if bit.is_empty() {
                     continue;
                 }
-                if let Some(alias_caps) = Regex::new(r"^([A-Za-z_]\w*)\s+as\s+([A-Za-z_]\w*)$").unwrap().captures(&bit) {
+                if let Some(alias_caps) = PY_ALIAS.captures(&bit) {
                     imports.push(ParsedImport {
                         name: alias_caps[1].to_string(),
                         from: from.clone(),
@@ -1188,7 +1311,7 @@ fn parse_python(_path: &str, lines: &[&str]) -> ParsedFile {
                 if bit.is_empty() {
                     continue;
                 }
-                let (name, from, alias) = if let Some(alias_caps) = Regex::new(r"^([\w.]+)\s+as\s+([A-Za-z_]\w*)$").unwrap().captures(bit) {
+                let (name, from, alias) = if let Some(alias_caps) = PY_DOTTED_ALIAS.captures(bit) {
                     (
                         alias_caps[1].split('.').next().unwrap_or(&alias_caps[1]).to_string(),
                         alias_caps[1].to_string(),
@@ -1573,7 +1696,7 @@ fn parse_csharp(_path: &str, lines: &[&str]) -> ParsedFile {
         if let Some(caps) = CS_USING.captures(line) {
             let full = caps[1].to_string();
             imports.push(ParsedImport {
-                name: full.split('.').last().unwrap_or(&full).to_string(),
+                name: full.split('.').next_back().unwrap_or(&full).to_string(),
                 from: full,
                 alias: None,
                 is_static: false,
@@ -1644,7 +1767,7 @@ fn parse_cpp(_path: &str, lines: &[&str]) -> ParsedFile {
         if let Some(caps) = CPP_INCLUDE.captures(line) {
             let full = caps[1].to_string();
             imports.push(ParsedImport {
-                name: full.split('/').last().unwrap_or(&full).to_string(),
+                name: full.split('/').next_back().unwrap_or(&full).to_string(),
                 from: full,
                 alias: None,
                 is_static: false,
@@ -1730,7 +1853,7 @@ fn parse_sql(_path: &str, lines: &[&str]) -> ParsedFile {
             "other"
         };
         let raw_name = caps[2].replace('"', "");
-        let name = raw_name.split('.').last().unwrap_or(&raw_name).to_string();
+        let name = raw_name.split('.').next_back().unwrap_or(&raw_name).to_string();
         add_symbol(
             &mut symbols,
             &name,
@@ -1767,7 +1890,7 @@ fn parse_xml(_path: &str, text: &str, lines: &[&str]) -> ParsedFile {
     let namespace = XML_NAMESPACE.captures(text).map(|caps| caps[1].to_string());
     let container = namespace
         .as_ref()
-        .and_then(|value| value.split('.').last())
+        .and_then(|value| value.split('.').next_back())
         .map(|value| value.to_string());
     for caps in XML_TAG.captures_iter(text) {
         let tag = &caps[1];
@@ -1902,6 +2025,91 @@ public class CostService {
         assert!(parsed.symbols.iter().any(|symbol| symbol.name == "OPEN" && symbol.kind == "enumMember"));
         let method = parsed.symbols.iter().find(|symbol| symbol.name == "calculate").unwrap();
         assert!(method.doc.as_deref().unwrap_or_default().contains("Calculate cost"));
+    }
+
+    #[test]
+    fn java_methods_with_trailing_comments_are_indexed() {
+        let source = r#"
+public class A {
+    public void run() { // 说明
+        helper();
+    }
+
+    int count(); // 接口里的声明
+
+    A(String name) { // 构造
+    }
+
+    String url = "http://x"; void a() {}
+}
+"#;
+        let parsed = parse_file("A.java", source);
+        let find = |name: &str, kind: &str| {
+            parsed
+                .symbols
+                .iter()
+                .find(|symbol| symbol.name == name && symbol.kind == kind)
+        };
+        let run = find("run", "method").expect("run 应该被索引");
+        assert_eq!((run.line, run.end_line), (3, 5));
+        assert_eq!(run.signature, "public void run()");
+        assert!(find("count", "method").is_some());
+        assert!(find("A", "constructor").is_some());
+    }
+
+    #[test]
+    fn java_methods_with_multiline_parameter_lists_are_indexed() {
+        let source = r#"
+public class Api {
+    @PostMapping("/x")
+    public Result<String> save(
+            @RequestBody Dto dto,
+            @RequestParam(value = "a") String a) {
+        return ok();
+    }
+
+    private static final Map<String, Integer> CACHE = new HashMap<>(
+            16);
+
+    protected void run(int a,
+                       int b)
+            throws IOException {
+        helper(a,
+               b);
+    }
+
+    public abstract int count(
+            String key);
+}
+"#;
+        let parsed = parse_file("Api.java", source);
+        let methods: Vec<(&str, u32, u32)> = parsed
+            .symbols
+            .iter()
+            .filter(|symbol| symbol.kind == "method")
+            .map(|symbol| (symbol.name.as_str(), symbol.line, symbol.end_line))
+            .collect();
+        assert_eq!(
+            methods,
+            vec![("save", 4, 8), ("run", 13, 18), ("count", 20, 21)],
+            "{:?}",
+            parsed.symbols
+        );
+    }
+
+    #[test]
+    fn call_lines_stay_correct_after_an_unterminated_quote() {
+        // 第 2 行的 don't 会打开一个永远不闭合的引号，之后的调用行号不能少算。
+        let source = "class A {\n    // don't panic\n    void f() {\n        target();\n    }\n}\n";
+        let calls = collect_calls(source);
+        assert!(calls.contains(&(4, "target".to_string())), "{calls:?}");
+    }
+
+    #[test]
+    fn python_docstring_quote_runs_do_not_panic() {
+        for source in ["def f():\n    \"\"\"\"\n", "def f():\n    '''''\n", "def f():\n    \"\"\"\"\"\"\n", "def f():\n    \"\"\"\"\"\"\"\n"] {
+            let _ = parse_file("a.py", source);
+        }
     }
 
     #[test]

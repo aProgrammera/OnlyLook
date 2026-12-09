@@ -23,7 +23,7 @@ import kanagawaLotus from 'shiki/themes/kanagawa-lotus.mjs'
 import type { SymbolInfo } from '@shared/types'
 import { api } from './api'
 import { blameAt, blameLabel, blameMarkdown, blamePath, openLineHistory, setBlameHintsRefresher } from './blame'
-import { getOpenLocationHandler } from './editorBridge'
+import { getOpenLocationHandler, receiverBefore, wordBounds } from './editorBridge'
 import { ensureWorkspaceModel } from './models'
 import { toAbsolute, toRelative } from './path'
 import { MONACO_LANGUAGES } from './lang'
@@ -585,7 +585,7 @@ function registerBlameHints(languages: string[]): void {
   })
   setBlameHintsRefresher(refreshBlameHints)
 
-  for (const language of [...languages, 'plaintext']) {
+  for (const language of new Set([...languages, 'plaintext'])) {
     monaco.languages.registerInlayHintsProvider(language, {
       onDidChangeInlayHints: (listener) => {
         hintListeners.add(listener)
@@ -648,12 +648,9 @@ function registerProviders(): void {
         const path = toRelative(model.uri.fsPath)
         if (!path) return []
         const lineText = model.getLineContent(position.lineNumber)
-        const before = lineText.slice(0, Math.max(0, position.column - 1))
-        const receiver = before.match(/([A-Za-z_$][\w$]*)\s*\.\s*$/)?.[1]
-        const word = lineText.slice(
-          Math.max(0, position.column - 1 - wordLengthBefore(lineText, position.column)),
-          position.column - 1 + wordLengthAfter(lineText, position.column)
-        )
+        const bounds = wordBounds(lineText, position.column)
+        const word = lineText.slice(bounds.start, bounds.end)
+        const receiver = receiverBefore(lineText, bounds.start + 1)
         if (!word) return []
         try {
           const locations = await api.symbols.definition({
@@ -687,10 +684,8 @@ function registerProviders(): void {
         const path = toRelative(model.uri.fsPath)
         if (!path) return null
         const lineText = model.getLineContent(position.lineNumber)
-        const word = lineText.slice(
-          Math.max(0, position.column - 1 - wordLengthBefore(lineText, position.column)),
-          position.column - 1 + wordLengthAfter(lineText, position.column)
-        )
+        const bounds = wordBounds(lineText, position.column)
+        const word = lineText.slice(bounds.start, bounds.end)
         if (!word) return null
         try {
           const result = await api.symbols.hover({
@@ -720,6 +715,7 @@ function registerProviders(): void {
 
     monaco.languages.registerDocumentSymbolProvider(language, {
       provideDocumentSymbols: async (model) => {
+        if (model.uri.query.includes('rev=')) return []
         const path = toRelative(model.uri.fsPath)
         if (!path) return []
         try {
@@ -732,7 +728,7 @@ function registerProviders(): void {
     })
   }
 
-  registerBlameHints(languages)
+  registerBlameHints(MONACO_LANGUAGES.map((language) => language.id))
 
   monaco.editor.registerEditorOpener({
     openCodeEditor: (_source, resource, selection) => {
@@ -764,26 +760,6 @@ function registerProviders(): void {
       return true
     }
   })
-}
-
-function wordLengthBefore(line: string, column: number): number {
-  let index = Math.max(0, Math.min(line.length, column - 1))
-  let length = 0
-  while (index > 0 && /[\w$]/.test(line[index - 1])) {
-    index--
-    length++
-  }
-  return length
-}
-
-function wordLengthAfter(line: string, column: number): number {
-  let index = Math.max(0, Math.min(line.length, column - 1))
-  let length = 0
-  while (index < line.length && /[\w$]/.test(line[index])) {
-    index++
-    length++
-  }
-  return length
 }
 
 export function editorOptions(
@@ -854,7 +830,7 @@ export function editorOptions(
     },
     automaticLayout: false,
     fixedOverflowWidgets: true,
-    contextmenu: true,
+    contextmenu: false,
     mouseWheelZoom: false,
     quickSuggestions: false,
     suggestOnTriggerCharacters: false,
@@ -911,6 +887,7 @@ export function diffOptions(
     },
     scrollBeyondLastLine: false,
     automaticLayout: true,
+    contextmenu: false,
     minimap: { enabled: false },
     padding: { top: 12, bottom: 20 },
     scrollbar: {
@@ -927,6 +904,7 @@ export {
   clearModels,
   getWorkspaceModel,
   invalidateModels,
+  isModelLoadCanceled,
   pinModel,
   reloadModel,
   unpinModel

@@ -1,4 +1,5 @@
 import { api } from './api'
+import { absoluteForClipboard } from './path'
 import { chooseWorkspaceWithSync, openWorkspaceWithSync, showGitView } from './actions'
 import { triggerEditorAction } from './editorBridge'
 import { findReferences, goToDefinition, showCallHierarchy, showSelectionHistory, showTypeHierarchy } from './navigate'
@@ -54,6 +55,13 @@ export function executeCommand(command: string, payload?: unknown): void {
         .then(() => ui.showToast('路径已复制', 'success'))
         .catch(() => ui.showToast('复制失败', 'error'))
       break
+    case 'copy-absolute-path':
+      if (!tab) return
+      void navigator.clipboard
+        .writeText(absoluteForClipboard(tab.path))
+        .then(() => ui.showToast('绝对路径已复制', 'success'))
+        .catch(() => ui.showToast('复制失败', 'error'))
+      break
     case 'reveal':
       if (tab) void api.workspace.reveal(tab.path)
       break
@@ -71,9 +79,6 @@ export function executeCommand(command: string, payload?: unknown): void {
       break
     case 'show-code':
       ui.setMode('code')
-      break
-    case 'show-db':
-      ui.setMode('db')
       break
     case 'command-palette':
       ui.openPalette('commands')

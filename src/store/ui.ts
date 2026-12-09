@@ -221,12 +221,13 @@ export const useUiStore = create<UiState>((set, get) => ({
     set((state) => ({ search: { ...state.search, showFilters: !state.search.showFilters } })),
   runSearch: async () => {
     const state = get().search
+    // 清空输入也要作废在途请求并取消后端搜索，否则旧结果会在清空之后重新冒出来。
+    const id = ++searchRequestId
+    if (id > 1) void api.files.cancelSearch(id - 1)
     if (!state.query.trim()) {
       set({ search: { ...state, results: null, error: null, loading: false } })
       return
     }
-    const id = ++searchRequestId
-    if (id > 1) void api.files.cancelSearch(id - 1)
     set({ search: { ...state, loading: true, error: null } })
     const options: SearchOptions = {
       query: state.query,

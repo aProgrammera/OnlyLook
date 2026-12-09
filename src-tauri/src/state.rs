@@ -1,4 +1,3 @@
-use crate::db::DbState;
 use crate::files::is_dir;
 use crate::git::get_repo_snapshot;
 use crate::index::{start_indexing, IndexState};
@@ -10,7 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
+
+/// 锁中毒说明持锁线程 panic 过。索引里没有必须回滚的中间状态，
+/// 继续用已有的数据，比让之后所有跳转、搜索命令跟着一起 panic 好。
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 pub struct AppState {
     pub workspace: Mutex<Option<WorkspaceInfo>>,
@@ -18,7 +23,6 @@ pub struct AppState {
     pub index: Arc<Mutex<IndexState>>,
     pub searches: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     pub watcher: Mutex<Option<WatcherHandle>>,
-    pub db: DbState,
     pub data_dir: PathBuf,
 }
 
@@ -37,21 +41,20 @@ impl AppState {
             index: Arc::new(Mutex::new(IndexState::default())),
             searches: Mutex::new(HashMap::new()),
             watcher: Mutex::new(None),
-            db: DbState::new(),
             data_dir,
         }
     }
 
     pub fn data_snapshot(&self) -> AppStateData {
-        self.data.lock().unwrap().clone()
+        lock(&self.data).clone()
     }
 
     pub fn current_workspace(&self) -> Option<WorkspaceInfo> {
-        self.workspace.lock().unwrap().clone()
+        lock(&self.workspace).clone()
     }
 
     pub fn save(&self) {
-        let data = self.data.lock().unwrap().clone();
+        let data = lock(&self.data).clone();
         let _ = fs::create_dir_all(&self.data_dir);
         if let Ok(raw) = serde_json::to_string_pretty(&data) {
             let path = self.data_dir.join("state.json");
@@ -63,7 +66,7 @@ impl AppState {
     }
 
     pub fn stop_watcher(&self) {
-        if let Some(mut watcher) = self.watcher.lock().unwrap().take() {
+        if let Some(mut watcher) = lock(&self.watcher).take() {
             watcher.stop();
         }
     }
@@ -92,9 +95,9 @@ pub fn open_workspace(app: &AppHandle, state: &AppState, path: &Path) -> Result<
         repos: repos.clone(),
         statuses,
     };
-    *state.workspace.lock().unwrap() = Some(info.clone());
+    *lock(&state.workspace) = Some(info.clone());
     {
-        let mut data = state.data.lock().unwrap();
+        let mut data = lock(&state.data);
         data.last_workspace = Some(info.path.clone());
         data.recent.retain(|item| item.path != info.path);
         data.recent.insert(
@@ -117,12 +120,18 @@ pub fn open_workspace(app: &AppHandle, state: &AppState, path: &Path) -> Result<
         path.to_path_buf(),
         repo_roots,
     ) {
-        Ok(watcher) => {
-            *state.watcher.lock().unwrap() = Some(watcher);
+        Ok(watcher) => *lock(&state.watcher) = Some(watcher),
+        // 监听失败不影响浏览和搜索，但要让用户知道界面不会再自动刷新。
+        Err(error) => {
+            let _ = app.emit("workspace:watch-error", error);
         }
-        Err(_) => {}
     }
-    start_indexing(app.clone(), state.index.clone(), path.to_path_buf());
+    start_indexing(
+        app.clone(),
+        state.index.clone(),
+        path.to_path_buf(),
+        state.data_dir.clone(),
+    );
     Ok(info)
 }
 
@@ -138,17 +147,15 @@ pub fn refresh_repos(app: &AppHandle, state: &AppState) -> Result<Option<Workspa
         repos: repos.clone(),
         statuses,
     };
-    *state.workspace.lock().unwrap() = Some(info.clone());
+    *lock(&state.workspace) = Some(info.clone());
 
     state.stop_watcher();
     let repo_roots = repos.iter().map(|repo| repo.root.clone()).collect::<Vec<_>>();
-    if let Ok(watcher) = start_watcher(
-        app.clone(),
-        state.index.clone(),
-        path,
-        repo_roots,
-    ) {
-        *state.watcher.lock().unwrap() = Some(watcher);
+    match start_watcher(app.clone(), state.index.clone(), path, repo_roots) {
+        Ok(watcher) => *lock(&state.watcher) = Some(watcher),
+        Err(error) => {
+            let _ = app.emit("workspace:watch-error", error);
+        }
     }
     Ok(Some(info))
 }

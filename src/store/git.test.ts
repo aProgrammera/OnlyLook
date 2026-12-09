@@ -1,13 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   GitChangedFile,
   GitCommit,
   GitCommitDetail,
   GitDiff,
   GitLogResult,
-  GitScope
+  GitScope,
+  GitStatusFile
 } from '@shared/types'
-import { useGitStore } from './git'
+import { markGitStale, takeGitStale, useGitStore } from './git'
 import { deferred } from './testing'
 
 const { git } = vi.hoisted(() => ({
@@ -161,6 +162,39 @@ describe('git store 乱序响应', () => {
     expect(useGitStore.getState().diff?.path).toBe('b.ts')
   })
 
+  it('同一文件同时有暂存和未暂存改动时，旧请求不能盖住当前选择', async () => {
+    const slow = deferred<GitDiff>()
+    const fast = deferred<GitDiff>()
+    git.workingDiff.mockImplementation((_root, _path, staged) =>
+      staged ? slow.promise : fast.promise
+    )
+    useGitStore.setState({ repoRoot: ROOT })
+    const staged: GitStatusFile = {
+      path: 'a.ts',
+      indexStatus: 'M',
+      workStatus: '',
+      status: 'M',
+      kind: 'staged'
+    }
+    const unstaged: GitStatusFile = {
+      path: 'a.ts',
+      indexStatus: '',
+      workStatus: 'M',
+      status: 'M',
+      kind: 'unstaged'
+    }
+
+    const stale = useGitStore.getState().selectWorkingFile(staged)
+    const latest = useGitStore.getState().selectWorkingFile(unstaged)
+    fast.resolve({ path: 'a.ts', mode: 'working' } as GitDiff)
+    await latest
+    slow.resolve({ path: 'a.ts', mode: 'staged' } as GitDiff)
+    await stale
+
+    expect(useGitStore.getState().selectedWorkingFile?.kind).toBe('unstaged')
+    expect(useGitStore.getState().diff?.mode).toBe('working')
+  })
+
   it('切换提交后，旧提交详情加载失败不报错', async () => {
     const stale = deferred<GitCommitDetail>()
     git.commit.mockImplementation((_root, hash) =>
@@ -204,5 +238,156 @@ describe('git store 乱序响应', () => {
 
     expect(hashes()).toEqual(['main'])
     expect(useGitStore.getState().loading).toBe(false)
+  })
+})
+
+describe('git store 静默刷新工作区 diff', () => {
+  const unstaged: GitStatusFile = {
+    path: 'a.ts',
+    indexStatus: '',
+    workStatus: 'M',
+    status: 'M',
+    kind: 'unstaged'
+  }
+  const diffOf = (tag: string) => ({ path: 'a.ts', mode: 'working', newContent: tag }) as unknown as GitDiff
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    useGitStore.getState().resetForWorkspace()
+    useGitStore.setState({ repoRoot: ROOT, diff: null, diffLoading: false, selectedWorkingFile: null })
+  })
+
+  it('重新选中当前文件时保留旧 diff、不转圈，请求回来再替换', async () => {
+    const refresh = deferred<GitDiff>()
+    git.workingDiff.mockResolvedValueOnce(diffOf('v1')).mockReturnValueOnce(refresh.promise)
+
+    await useGitStore.getState().selectWorkingFile(unstaged)
+    expect(useGitStore.getState().diff).toEqual(diffOf('v1'))
+
+    const pending = useGitStore.getState().selectWorkingFile({ ...unstaged })
+    expect(useGitStore.getState().diff).toEqual(diffOf('v1'))
+    expect(useGitStore.getState().diffLoading).toBe(false)
+
+    refresh.resolve(diffOf('v2'))
+    await pending
+    expect(useGitStore.getState().diff).toEqual(diffOf('v2'))
+    expect(useGitStore.getState().diffLoading).toBe(false)
+  })
+
+  it('选择另一个文件或另一组（暂存/未暂存）时照旧清空并显示加载中', async () => {
+    const next = deferred<GitDiff>()
+    git.workingDiff.mockResolvedValueOnce(diffOf('v1')).mockReturnValueOnce(next.promise)
+    await useGitStore.getState().selectWorkingFile(unstaged)
+
+    const pending = useGitStore.getState().selectWorkingFile({ ...unstaged, kind: 'staged' })
+    expect(useGitStore.getState().diff).toBeNull()
+    expect(useGitStore.getState().diffLoading).toBe(true)
+    next.resolve(diffOf('staged'))
+    await pending
+  })
+
+  it('还没有 diff（首次加载中）时再次选中，不算静默刷新', async () => {
+    const first = deferred<GitDiff>()
+    const second = deferred<GitDiff>()
+    git.workingDiff.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+
+    const a = useGitStore.getState().selectWorkingFile(unstaged)
+    const b = useGitStore.getState().selectWorkingFile({ ...unstaged })
+    expect(useGitStore.getState().diffLoading).toBe(true)
+    second.resolve(diffOf('latest'))
+    await b
+    first.resolve(diffOf('old'))
+    await a
+
+    expect(useGitStore.getState().diff).toEqual(diffOf('latest'))
+  })
+
+  it('静默请求被更新的请求取代后，旧结果晚到不能覆盖', async () => {
+    const slow = deferred<GitDiff>()
+    const fast = deferred<GitDiff>()
+    git.workingDiff
+      .mockResolvedValueOnce(diffOf('v1'))
+      .mockReturnValueOnce(slow.promise)
+      .mockReturnValueOnce(fast.promise)
+    await useGitStore.getState().selectWorkingFile(unstaged)
+
+    const stale = useGitStore.getState().selectWorkingFile({ ...unstaged })
+    const latest = useGitStore.getState().selectWorkingFile({ ...unstaged })
+    fast.resolve(diffOf('v3'))
+    await latest
+    slow.resolve(diffOf('v2'))
+    await stale
+
+    expect(useGitStore.getState().diff).toEqual(diffOf('v3'))
+  })
+
+  it('静默刷新失败时继续显示旧 diff，不报错', async () => {
+    git.workingDiff.mockResolvedValueOnce(diffOf('v1')).mockRejectedValueOnce(new Error('文件已不存在'))
+    await useGitStore.getState().selectWorkingFile(unstaged)
+    await useGitStore.getState().selectWorkingFile({ ...unstaged })
+
+    expect(useGitStore.getState().diff).toEqual(diffOf('v1'))
+    expect(useGitStore.getState().error).toBeNull()
+    expect(useGitStore.getState().diffLoading).toBe(false)
+  })
+})
+
+describe('git store refreshLight 防抖', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+    useGitStore.getState().resetForWorkspace()
+    useGitStore.setState({ repoRoot: ROOT, gitTab: 'history', scope: branch('main') })
+    git.log.mockResolvedValue(page('a'))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('短时间内的多次调用只重载一次分支、标签和提交列表', async () => {
+    const calls = [
+      useGitStore.getState().refreshLight(),
+      useGitStore.getState().refreshLight(),
+      useGitStore.getState().refreshLight()
+    ]
+    await vi.advanceTimersByTimeAsync(100)
+    expect(git.branches).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(400)
+    await Promise.all(calls)
+
+    expect(git.branches).toHaveBeenCalledTimes(1)
+    expect(git.log).toHaveBeenCalledTimes(1)
+  })
+
+  it('重载开始后到达的新变化会再触发一次', async () => {
+    const first = useGitStore.getState().refreshLight()
+    await vi.advanceTimersByTimeAsync(400)
+    await first
+    const second = useGitStore.getState().refreshLight()
+    await vi.advanceTimersByTimeAsync(400)
+    await second
+
+    expect(git.branches).toHaveBeenCalledTimes(2)
+  })
+
+  it('在变更页只刷新分支和标签，不重载提交列表', async () => {
+    useGitStore.setState({ gitTab: 'changes' })
+    const pending = useGitStore.getState().refreshLight()
+    await vi.advanceTimersByTimeAsync(400)
+    await pending
+
+    expect(git.branches).toHaveBeenCalledTimes(1)
+    expect(git.log).not.toHaveBeenCalled()
+  })
+
+  it('代码视图里记下的过期标记只消费一次，切换工作区后清掉', () => {
+    expect(takeGitStale()).toBe(false)
+    markGitStale()
+    expect(takeGitStale()).toBe(true)
+    expect(takeGitStale()).toBe(false)
+    markGitStale()
+    useGitStore.getState().resetForWorkspace()
+    expect(takeGitStale()).toBe(false)
   })
 })

@@ -1,4 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react'
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode
+} from 'react'
 import { ChevronRight, Folder, FolderOpen, Loader2 } from 'lucide-react'
 import type { DirEntry, GitStatusFile } from '@shared/types'
 import { api } from '@/lib/api'
@@ -7,13 +16,8 @@ import { useEditorStore } from '@/store/editor'
 import { useGitStore } from '@/store/git'
 import { useUiStore } from '@/store/ui'
 import { useWorkspaceStore } from '@/store/workspace'
-import { workspacePathForRepoFile } from '@/lib/path'
+import { absoluteForClipboard, workspacePathForRepoFile } from '@/lib/path'
 import { revealLabel } from '@/lib/platform'
-
-interface StatusMark {
-  letter: string
-  color: string
-}
 
 const STATUS_COLORS: Record<string, string> = {
   A: 'var(--green)',
@@ -25,6 +29,85 @@ const STATUS_COLORS: Record<string, string> = {
   '!': 'var(--red-strong)',
   T: 'var(--purple)'
 }
+
+interface TreeRowProps {
+  entry: DirEntry
+  depth: number
+  expanded: boolean
+  active: boolean
+  statusLetter: string | undefined
+  hasChanges: boolean
+  onOpen: (entry: DirEntry, pin: boolean) => void
+  onToggle: (path: string) => void
+  onPin: (entry: DirEntry) => void
+  onMenu: (event: MouseEvent, entry: DirEntry) => void
+}
+
+// 只接收原始值和稳定的回调，状态刷新时没有变化的行不会重新渲染。
+const TreeRow = memo(function TreeRow({
+  entry,
+  depth,
+  expanded,
+  active,
+  statusLetter,
+  hasChanges,
+  onOpen,
+  onToggle,
+  onPin,
+  onMenu
+}: TreeRowProps) {
+  return (
+    <div
+      role="treeitem"
+      aria-expanded={entry.isDir ? expanded : undefined}
+      aria-selected={active}
+      tabIndex={0}
+      data-tree-row
+      className={`tree-row ${active ? 'active' : ''}`}
+      style={{ paddingLeft: 8 + depth * 12 }}
+      onClick={() => onOpen(entry, false)}
+      onDoubleClick={() => {
+        if (!entry.isDir) onPin(entry)
+      }}
+      onContextMenu={(event) => onMenu(event, entry)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault()
+          onOpen(entry, true)
+        } else if (event.key === 'ArrowRight' && entry.isDir) {
+          if (!expanded) onToggle(entry.path)
+        } else if (event.key === 'ArrowLeft' && entry.isDir) {
+          if (expanded) onToggle(entry.path)
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault()
+          const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-tree-row]'))
+          const index = rows.indexOf(event.currentTarget)
+          const next = rows[index + (event.key === 'ArrowDown' ? 1 : -1)]
+          next?.focus()
+        }
+      }}
+    >
+      <span className={`tree-chevron ${entry.isDir ? '' : 'hidden'}`}>
+        <ChevronRight size={12} className={expanded ? 'rotated' : ''} />
+      </span>
+      {entry.isDir ? (
+        <span className="tree-folder-icon">
+          {expanded ? <FolderOpen size={14} /> : <Folder size={14} />}
+        </span>
+      ) : (
+        <FileIcon name={entry.name} />
+      )}
+      <span className={`tree-name ${entry.isDir ? 'dir' : ''}`}>{entry.name}</span>
+      {entry.isDir && hasChanges ? <span className="tree-dot" /> : null}
+      {!entry.isDir && statusLetter ? (
+        <span className="tree-status" style={{ color: STATUS_COLORS[statusLetter] ?? 'var(--text-2)' }}>
+          {statusLetter}
+        </span>
+      ) : null}
+      {entry.symlink ? <span className="tree-symlink">↗</span> : null}
+    </div>
+  )
+})
 
 export function FileTree() {
   const workspace = useWorkspaceStore((state) => state.workspace)
@@ -48,13 +131,15 @@ export function FileTree() {
   const generation = useRef(0)
   const inflightDirs = useRef(new Map<string, Promise<DirEntry[]>>())
   const revealedPath = useRef<string | null>(null)
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
 
   useEffect(() => {
     generation.current++
   }, [workspace?.path])
 
   const statusMap = useMemo(() => {
-    const map = new Map<string, StatusMark>()
+    const map = new Map<string, string>()
     const dirs = new Set<string>()
     for (const repo of repos) {
       const status = statuses[repo.root]
@@ -62,10 +147,7 @@ export function FileTree() {
       const add = (file: GitStatusFile) => {
         const workspacePath = workspacePathForRepoFile(repo, file.path)
         if (!workspacePath) return
-        map.set(workspacePath, {
-          letter: file.status,
-          color: STATUS_COLORS[file.status] ?? 'var(--text-2)'
-        })
+        map.set(workspacePath, file.status)
         const parts = workspacePath.split('/')
         for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
       }
@@ -77,7 +159,7 @@ export function FileTree() {
     return { files: map, dirs }
   }, [repos, statuses])
 
-  const loadDir = (path: string): Promise<DirEntry[]> => {
+  const loadDir = useCallback((path: string): Promise<DirEntry[]> => {
     // 同一目录的并发请求（挂载、刷新、展开）合并成一次 IPC。
     const inflight = inflightDirs.current.get(path)
     if (inflight) return inflight
@@ -99,7 +181,9 @@ export function FileTree() {
         return []
       })
       .finally(() => {
-        inflightDirs.current.delete(path)
+        // 切换工作区时清空了 inflightDirs；旧请求晚到不能删掉新工作区的同名请求。
+        if (inflightDirs.current.get(path) === task) inflightDirs.current.delete(path)
+        if (current !== generation.current) return
         setLoading((state) => {
           const next = new Set(state)
           next.delete(path)
@@ -108,12 +192,13 @@ export function FileTree() {
       })
     inflightDirs.current.set(path, task)
     return task
-  }
+  }, [])
 
   useEffect(() => {
     inflightDirs.current.clear()
     setChildren({})
     setExpanded(new Set(['']))
+    setLoading(new Set())
     setRootLoading(true)
     void loadDir('').finally(() => setRootLoading(false))
   }, [workspace?.path])
@@ -150,8 +235,8 @@ export function FileTree() {
     row.scrollIntoView({ block: 'nearest' })
   }, [activePath, children, expanded])
 
-  const toggleDir = (path: string) => {
-    if (expanded.has(path)) {
+  const toggleDir = useCallback((path: string) => {
+    if (expandedRef.current.has(path)) {
       setExpanded((state) => {
         const next = new Set(state)
         next.delete(path)
@@ -159,59 +244,85 @@ export function FileTree() {
       })
     } else {
       setExpanded((state) => new Set(state).add(path))
-      if (!children[path]) void loadDir(path)
+      // 目录折叠期间可能被外部改动，展开时重新读盘，不复用旧快照。
+      void loadDir(path)
     }
-  }
+  }, [loadDir])
 
-  const openEntry = (entry: DirEntry, pin = false) => {
-    if (entry.isDir) {
-      toggleDir(entry.path)
-    } else {
-      openFile(entry.path, pin ? { pin: true } : { preview: true })
-    }
-  }
+  const openEntry = useCallback(
+    (entry: DirEntry, pin: boolean) => {
+      if (entry.isDir) {
+        toggleDir(entry.path)
+      } else {
+        openFile(entry.path, pin ? { pin: true } : { preview: true })
+      }
+    },
+    [toggleDir, openFile]
+  )
 
-  const copyPath = async (path: string) => {
-    try {
-      await navigator.clipboard.writeText(path)
-      showToast('路径已复制', 'success')
-    } catch {
-      showToast('复制失败', 'error')
-    }
-  }
+  const pinEntry = useCallback(
+    (entry: DirEntry) => {
+      openFile(entry.path, { pin: true })
+      pinTab(entry.path)
+    },
+    [openFile, pinTab]
+  )
 
-  const openMenu = (event: MouseEvent, entry: DirEntry) => {
-    event.preventDefault()
-    event.stopPropagation()
-    openContextMenu(event.clientX, event.clientY, [
-      {
-        label: entry.isDir ? (expanded.has(entry.path) ? '折叠文件夹' : '展开文件夹') : '打开文件',
-        action: () => openEntry(entry, true)
-      },
-      ...(entry.isDir
-        ? []
-        : [
-            {
-              label: '打开并固定',
-              action: () => openFile(entry.path, { pin: true })
-            }
-          ]),
-      { separator: true },
-      { label: revealLabel, action: () => void api.workspace.reveal(entry.path) },
-      { label: '复制相对路径', action: () => void copyPath(entry.path) },
-      ...(entry.isDir
-        ? []
-        : [
-            { separator: true },
-            {
-              label: '文件历史',
-              action: () => {
-                void useGitStore.getState().peekHistory(entry.path)
+  const copyPath = useCallback(
+    async (path: string, message = '路径已复制') => {
+      try {
+        await navigator.clipboard.writeText(path)
+        showToast(message, 'success')
+      } catch {
+        showToast('复制失败', 'error')
+      }
+    },
+    [showToast]
+  )
+
+  const openMenu = useCallback(
+    (event: MouseEvent, entry: DirEntry) => {
+      event.preventDefault()
+      event.stopPropagation()
+      openContextMenu(event.clientX, event.clientY, [
+        {
+          label: entry.isDir
+            ? expandedRef.current.has(entry.path)
+              ? '折叠文件夹'
+              : '展开文件夹'
+            : '打开文件',
+          action: () => openEntry(entry, true)
+        },
+        ...(entry.isDir
+          ? []
+          : [
+              {
+                label: '打开并固定',
+                action: () => openFile(entry.path, { pin: true })
               }
-            }
-          ])
-    ])
-  }
+            ]),
+        { separator: true },
+        { label: revealLabel, action: () => void api.workspace.reveal(entry.path) },
+        { label: '复制相对路径', action: () => void copyPath(entry.path) },
+        {
+          label: '复制绝对路径',
+          action: () => void copyPath(absoluteForClipboard(entry.path), '绝对路径已复制')
+        },
+        ...(entry.isDir
+          ? []
+          : [
+              { separator: true },
+              {
+                label: '文件历史',
+                action: () => {
+                  void useGitStore.getState().peekHistory(entry.path)
+                }
+              }
+            ])
+      ])
+    },
+    [openContextMenu, openEntry, openFile, copyPath]
+  )
 
   const renderEntries = (path: string, depth: number): ReactNode => {
     const entries = children[path]
@@ -228,64 +339,20 @@ export function FileTree() {
     }
     return entries.map((entry) => {
       const isExpanded = expanded.has(entry.path)
-      const status = statusMap.files.get(entry.path)
-      const isActive = !entry.isDir && entry.path === activePath
       return (
         <div key={entry.path}>
-          <div
-            role="treeitem"
-            aria-expanded={entry.isDir ? isExpanded : undefined}
-            aria-selected={isActive}
-            tabIndex={0}
-            data-tree-row
-            className={`tree-row ${isActive ? 'active' : ''}`}
-            style={{ paddingLeft: 8 + depth * 12 }}
-            onClick={() => openEntry(entry)}
-            onDoubleClick={() => {
-              if (!entry.isDir) {
-                openFile(entry.path, { pin: true })
-                pinTab(entry.path)
-              }
-            }}
-            onContextMenu={(event) => openMenu(event, entry)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault()
-                openEntry(entry, true)
-              } else if (event.key === 'ArrowRight' && entry.isDir) {
-                if (!isExpanded) toggleDir(entry.path)
-              } else if (event.key === 'ArrowLeft' && entry.isDir) {
-                if (isExpanded) toggleDir(entry.path)
-              } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault()
-                const rows = Array.from(
-                  document.querySelectorAll<HTMLElement>('[data-tree-row]')
-                )
-                const index = rows.indexOf(event.currentTarget)
-                const next = rows[index + (event.key === 'ArrowDown' ? 1 : -1)]
-                next?.focus()
-              }
-            }}
-          >
-            <span className={`tree-chevron ${entry.isDir ? '' : 'hidden'}`}>
-              <ChevronRight size={12} className={isExpanded ? 'rotated' : ''} />
-            </span>
-            {entry.isDir ? (
-              <span className="tree-folder-icon">
-                {isExpanded ? <FolderOpen size={14} /> : <Folder size={14} />}
-              </span>
-            ) : (
-              <FileIcon name={entry.name} />
-            )}
-            <span className={`tree-name ${entry.isDir ? 'dir' : ''}`}>{entry.name}</span>
-            {entry.isDir && statusMap.dirs.has(entry.path) ? <span className="tree-dot" /> : null}
-            {!entry.isDir && status ? (
-              <span className="tree-status" style={{ color: status.color }}>
-                {status.letter}
-              </span>
-            ) : null}
-            {entry.symlink ? <span className="tree-symlink">↗</span> : null}
-          </div>
+          <TreeRow
+            entry={entry}
+            depth={depth}
+            expanded={isExpanded}
+            active={!entry.isDir && entry.path === activePath}
+            statusLetter={statusMap.files.get(entry.path)}
+            hasChanges={entry.isDir && statusMap.dirs.has(entry.path)}
+            onOpen={openEntry}
+            onToggle={toggleDir}
+            onPin={pinEntry}
+            onMenu={openMenu}
+          />
           {entry.isDir && isExpanded ? renderEntries(entry.path, depth + 1) : null}
         </div>
       )

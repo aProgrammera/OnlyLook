@@ -18,8 +18,8 @@ export function ContextMenu() {
   if (!menu) return null
   const width = 220
   const height = Math.min(menu.items.length * 30 + 12, 360)
-  const x = Math.min(menu.x, window.innerWidth - width - 8)
-  const y = Math.min(menu.y, window.innerHeight - height - 8)
+  const x = Math.max(8, Math.min(menu.x, window.innerWidth - width - 8))
+  const y = Math.max(8, Math.min(menu.y, window.innerHeight - height - 8))
 
   return (
     <div className="context-layer" onMouseDown={close} onContextMenu={(event) => event.preventDefault()}>

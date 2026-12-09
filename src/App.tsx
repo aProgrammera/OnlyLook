@@ -6,7 +6,6 @@ import { ActivityRail } from './components/ActivityRail'
 import { CodeView } from './components/CodeView'
 import { CommandPalette } from './components/CommandPalette'
 import { ContextMenu } from './components/ContextMenu'
-const DbView = lazy(() => import('./components/DbView').then((mod) => ({ default: mod.DbView })))
 const GitView = lazy(() => import('./components/GitView').then((mod) => ({ default: mod.GitView })))
 import { ShortcutsOverlay } from './components/ShortcutsOverlay'
 import { SearchOverlay } from './components/SearchOverlay'
@@ -20,11 +19,11 @@ import { executeCommand } from './lib/executeCommand'
 import { findReferences } from './lib/navigate'
 import { openDroppedWithSync, syncWorkspace } from './lib/actions'
 import { applyTheme } from './lib/theme'
-import { prefetchMonaco, setEditorTheme } from './lib/monaco'
+import { invalidateLoadedModels, prefetchMonaco, setEditorTheme } from './lib/monaco'
 import { basename, toRelative } from './lib/path'
 import { isMac } from './lib/platform'
 import { useEditorStore } from './store/editor'
-import { useGitStore } from './store/git'
+import { takeGitStale, useGitStore, markGitStale } from './store/git'
 import { useUiStore } from './store/ui'
 import { useWorkspaceStore } from './store/workspace'
 
@@ -118,18 +117,23 @@ export default function App() {
       })
     )
     register(
+      // 文件监听失效后界面不会再自动刷新，必须显式告诉用户，不能静默降级。
+      events.onWatchError((message) => {
+        useUiStore.getState().showToast(message, 'error')
+      })
+    )
+    register(
       events.onWorkspaceChanged((event) => {
         useWorkspaceStore.getState().onFsChanged(event)
+        // 编辑器不一定挂载着（Git 视图、没有标签），缓存的模型要在这里统一失效。
+        invalidateLoadedModels(event.paths)
       })
     )
     register(
       events.onGitChanged((event) => {
-        void useWorkspaceStore.getState().refreshStatuses(event.roots)
-        if (useUiStore.getState().mode === 'git') {
-          window.setTimeout(() => {
-            void useGitStore.getState().refreshLight()
-          }, 350)
-        }
+        useWorkspaceStore.getState().scheduleStatusRefresh(event.roots)
+        if (useUiStore.getState().mode === 'git') void useGitStore.getState().refreshLight()
+        else markGitStale()
       })
     )
 
@@ -137,6 +141,18 @@ export default function App() {
       disposed = true
       unlisteners.forEach((unlisten) => unlisten())
     }
+  }, [])
+
+  useEffect(() => {
+    if (mode === 'git' && takeGitStale()) void useGitStore.getState().refreshLight()
+  }, [mode])
+
+  useEffect(() => {
+    const onVisible = (): void => {
+      if (document.visibilityState === 'visible') useWorkspaceStore.getState().flushStatusRefresh()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
   }, [])
 
   useEffect(() => {
@@ -228,11 +244,6 @@ export default function App() {
       if (mod && event.shiftKey && lower === 'g') {
         event.preventDefault()
         executeCommand('show-git')
-        return
-      }
-      if (mod && event.shiftKey && lower === 'd') {
-        event.preventDefault()
-        executeCommand('show-db')
         return
       }
       if (mod && event.shiftKey && lower === 'l') {
@@ -370,7 +381,7 @@ export default function App() {
               <CodeView />
             ) : (
               <Suspense fallback={null}>
-                {mode === 'db' ? <DbView /> : <GitView />}
+                <GitView />
               </Suspense>
             )}
           </main>

@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod parsers;
 pub mod types;
 
@@ -21,7 +22,8 @@ const MAX_FILES: usize = 30_000;
 
 #[derive(Debug, Clone)]
 pub struct CallerLink {
-    pub file: String,
+    /// 同一文件的所有调用点共用一份路径，避免每个调用点各自分配一个字符串。
+    pub file: Arc<str>,
     pub line: u32,
 }
 
@@ -39,19 +41,25 @@ pub struct FileRecord {
     pub path: String,
     pub mtime_ms: f64,
     pub size: u64,
+    /// 符号表里的同一份 Arc。parsed.symbols 只在插入时用，之后清空，
+    /// 否则每个符号的字符串会在内存里存两遍。
+    pub symbols: Vec<Arc<SymbolInfo>>,
     pub parsed: types::ParsedFile,
 }
 
+#[derive(Default)]
 pub struct IndexState {
     pub root: Option<PathBuf>,
     pub generation: u64,
     /// 扫描阶段顺带记录的全部文件，供命令面板复用，避免二次遍历工作区。
-    pub all_files: Vec<String>,
+    /// Arc：每次搜索、引用查询都要拿一份，整份克隆几十万条字符串太贵；增量维护时才写时复制。
+    pub all_files: Arc<Vec<String>>,
     pub files_ready: bool,
     pub files: HashMap<String, FileRecord>,
-    pub by_name: HashMap<String, Vec<SymbolInfo>>,
+    /// by_name 与 all 共享同一份符号：每个符号只存一次，两张表里各放一个 Arc。
+    pub by_name: HashMap<String, Vec<Arc<SymbolInfo>>>,
     pub by_base: HashMap<String, Vec<String>>,
-    pub all: Vec<SymbolInfo>,
+    pub all: Vec<Arc<SymbolInfo>>,
     /// tsconfig / jsconfig `paths` 别名：`(路径模式, 工作区相对目标模式)`。
     pub aliases: Vec<(String, String)>,
     /// 父类型简单名 → 直接子类型。和符号表一起增减。
@@ -61,24 +69,6 @@ pub struct IndexState {
     pub status: IndexStatus,
 }
 
-impl Default for IndexState {
-    fn default() -> Self {
-        Self {
-            root: None,
-            generation: 0,
-            all_files: Vec::new(),
-            files_ready: false,
-            files: HashMap::new(),
-            by_name: HashMap::new(),
-            by_base: HashMap::new(),
-            all: Vec::new(),
-            aliases: Vec::new(),
-            subtypes: HashMap::new(),
-            callers: HashMap::new(),
-            status: IndexStatus::default(),
-        }
-    }
-}
 
 /// tsconfig / jsconfig 允许注释和尾随逗号，交给 JSON 解析器之前先去掉。
 fn strip_jsonc(text: &str) -> String {
@@ -119,7 +109,11 @@ fn strip_jsonc(text: &str) -> String {
                         }
                     }
                 }
-                ',' if chars.clone().skip_while(|next| next.is_whitespace()).next().map(|next| next == '}' || next == ']') == Some(true) => {}
+                ',' if chars
+                    .clone()
+                    .find(|next| !next.is_whitespace())
+                    .map(|next| next == '}' || next == ']')
+                    == Some(true) => {}
                 _ => out.push(ch),
             }
         }
@@ -174,18 +168,57 @@ fn metadata_mtime(path: &Path) -> Option<(f64, u64)> {
     Some((mtime, metadata.len()))
 }
 
-pub fn start_indexing(app: AppHandle, index: Arc<Mutex<IndexState>>, root: PathBuf) {
+/// 切换或重开工作区时清空所有按文件登记的表。subtypes、callers 也要清：
+/// 否则旧工作区里同名路径的调用点和子类型会串到新工作区，重开同一个工作区还会让调用点重复。
+fn reset_tables(state: &mut IndexState) {
+    state.files.clear();
+    state.by_name.clear();
+    state.by_base.clear();
+    state.all.clear();
+    state.subtypes.clear();
+    state.callers.clear();
+}
+
+/// 读盘并解析一批文件。不碰索引状态，所以可以不持锁并行执行。
+fn parse_batch(root: &Path, batch: &[String]) -> Vec<FileRecord> {
+    batch
+        .par_iter()
+        .filter_map(|file| {
+            let abs_path = root.join(file);
+            let (mtime, size) = metadata_mtime(&abs_path)?;
+            if size > MAX_FILE_SIZE {
+                return None;
+            }
+            let raw = read_raw_file(&abs_path, MAX_FILE_SIZE as usize).ok()?;
+            if raw.binary {
+                return None;
+            }
+            let text = text_from_buffer(&raw.buffer);
+            Some(FileRecord {
+                path: file.clone(),
+                mtime_ms: mtime,
+                size,
+                symbols: Vec::new(),
+                parsed: parse_guarded(file, &text)?,
+            })
+        })
+        .collect()
+}
+
+pub fn start_indexing(
+    app: AppHandle,
+    index: Arc<Mutex<IndexState>>,
+    root: PathBuf,
+    cache_dir: PathBuf,
+) {
     let generation = {
-        let mut state = index.lock().unwrap();
+        let mut state = crate::state::lock(&index);
         state.generation += 1;
         state.root = Some(root.clone());
         state.aliases = load_path_aliases(&root);
-        state.all_files = Vec::new();
+        state.all_files = Arc::new(Vec::new());
         state.files_ready = false;
-        state.files.clear();
-        state.by_name.clear();
-        state.by_base.clear();
-        state.all.clear();
+        reset_tables(&mut state);
         state.status = IndexStatus {
             phase: "scanning".into(),
             ..Default::default()
@@ -196,19 +229,20 @@ pub fn start_indexing(app: AppHandle, index: Arc<Mutex<IndexState>>, root: PathB
 
     std::thread::spawn(move || {
         let all_files = list_files(&root);
-        let candidates: Vec<String> = all_files
+        let mut candidates: Vec<String> = all_files
             .iter()
             .filter(|file| is_symbol_source(file))
-            .take(MAX_FILES)
             .cloned()
             .collect();
-        let truncated = candidates.len() == MAX_FILES;
+        // 刚好等于上限不算截断，只有真的被截掉才报。
+        let truncated = candidates.len() > MAX_FILES;
+        candidates.truncate(MAX_FILES);
         {
-            let mut state = index.lock().unwrap();
+            let mut state = crate::state::lock(&index);
             if state.generation != generation {
                 return;
             }
-            state.all_files = all_files;
+            state.all_files = Arc::new(all_files);
             state.files_ready = true;
             state.status.phase = "indexing".into();
             state.status.files_total = candidates.len();
@@ -219,40 +253,29 @@ pub fn start_indexing(app: AppHandle, index: Arc<Mutex<IndexState>>, root: PathB
         let batch_size = 96;
         let mut done = 0usize;
         let mut last_emit = std::time::Instant::now();
+        // 解析结果按工作区缓存到磁盘：重开时没变的文件直接复用，不再读盘重解析。
+        let cache_path = cache::cache_path(&cache_dir, &root);
+        let mut cached = cache::load(&cache_path, &root).unwrap_or_default();
+        let mut writer = cache::Writer::create(&cache_path, &root);
         for batch in candidates.chunks(batch_size) {
             {
-                let state = index.lock().unwrap();
+                let state = crate::state::lock(&index);
                 if state.generation != generation {
                     return;
                 }
             }
-            let parsed_records: Vec<FileRecord> = batch
-                .par_iter()
-                .filter_map(|file| {
-                    let abs_path = root.join(file);
-                    let (mtime, size) = metadata_mtime(&abs_path)?;
-                    if size > MAX_FILE_SIZE {
-                        return None;
-                    }
-                    let raw = read_raw_file(&abs_path, MAX_FILE_SIZE as usize).ok()?;
-                    if raw.binary {
-                        return None;
-                    }
-                    let text = text_from_buffer(&raw.buffer);
-                    Some(FileRecord {
-                        path: file.clone(),
-                        mtime_ms: mtime,
-                        size,
-                        parsed: parsers::parse_file(file, &text),
-                    })
-                })
-                .collect();
+            let (reused, pending) = take_cached(&root, batch, &mut cached);
+            let parsed_records = parse_batch(&root, &pending);
             {
-                let mut state = index.lock().unwrap();
+                let mut state = crate::state::lock(&index);
                 if state.generation != generation {
                     return;
                 }
-                for record in parsed_records {
+                for record in reused.into_iter().chain(parsed_records) {
+                    // 必须先写缓存再入索引：insert_record 会清空 parsed.symbols。
+                    if let Some(writer) = writer.as_mut() {
+                        writer.write(&record);
+                    }
                     add_record(&mut state, record);
                 }
                 done += batch.len();
@@ -268,8 +291,12 @@ pub fn start_indexing(app: AppHandle, index: Arc<Mutex<IndexState>>, root: PathB
             }
             std::thread::yield_now();
         }
+        if let Some(writer) = writer {
+            writer.finish();
+        }
+        cache::prune(&cache_dir, &cache_path);
 
-        let mut state = index.lock().unwrap();
+        let mut state = crate::state::lock(&index);
         if state.generation != generation {
             return;
         }
@@ -280,6 +307,36 @@ pub fn start_indexing(app: AppHandle, index: Arc<Mutex<IndexState>>, root: PathB
     });
 }
 
+/// 一批文件里，时间戳和大小都没变的直接从缓存复用，剩下的才读盘解析。
+fn take_cached(
+    root: &Path,
+    batch: &[String],
+    cached: &mut HashMap<String, cache::CachedFile>,
+) -> (Vec<FileRecord>, Vec<String>) {
+    let mut reused = Vec::new();
+    let mut pending = Vec::new();
+    for path in batch {
+        let Some(entry) = cached.remove(path) else {
+            pending.push(path.clone());
+            continue;
+        };
+        let same_stamp = metadata_mtime(&root.join(path))
+            .is_some_and(|(mtime, size)| (entry.mtime_ms - mtime).abs() < 1.0 && entry.size == size);
+        if same_stamp {
+            reused.push(FileRecord {
+                path: path.clone(),
+                mtime_ms: entry.mtime_ms,
+                size: entry.size,
+                symbols: Vec::new(),
+                parsed: entry.parsed,
+            });
+        } else {
+            pending.push(path.clone());
+        }
+    }
+    (reused, pending)
+}
+
 fn base_name(path: &str) -> String {
     Path::new(path)
         .file_stem()
@@ -288,13 +345,8 @@ fn base_name(path: &str) -> String {
         .to_lowercase()
 }
 
-fn symbol_id(path: &str, symbol: &types::ParsedSymbol) -> String {
-    format!("{}:{}:{}:{}", path, symbol.line, symbol.column, symbol.name)
-}
-
 fn symbol_info(record: &FileRecord, symbol: &types::ParsedSymbol) -> SymbolInfo {
     SymbolInfo {
-        id: symbol_id(&record.path, symbol),
         name: symbol.name.clone(),
         kind: symbol.kind.clone(),
         file: record.path.clone(),
@@ -308,36 +360,35 @@ fn symbol_info(record: &FileRecord, symbol: &types::ParsedSymbol) -> SymbolInfo 
         language: record.parsed.language.clone(),
         package_name: record.parsed.package_name.clone(),
         depth: symbol.depth,
-        search_key: format!(
-            "{} {} {}",
-            symbol.name,
-            symbol.container.as_deref().unwrap_or(""),
-            record.path
-        ),
     }
 }
 
 fn add_record(state: &mut IndexState, record: FileRecord) {
     remove_files(state, [record.path.clone()]);
+    insert_record(state, record);
+}
+
+/// 调用方保证这个路径此刻不在索引里：初次建索引，或者已经批量摘除过。
+fn insert_record(state: &mut IndexState, mut record: FileRecord) {
     let base = base_name(&record.path);
     state
         .by_base
         .entry(base)
         .or_default()
         .push(record.path.clone());
+    let mut symbols: Vec<Arc<SymbolInfo>> = Vec::with_capacity(record.parsed.symbols.len());
     for symbol in &record.parsed.symbols {
-        let info = symbol_info(&record, symbol);
+        let info = Arc::new(symbol_info(&record, symbol));
         state
             .by_name
             .entry(info.name.clone())
             .or_default()
-            .push(info.clone());
-        state.all.push(info);
+            .push(Arc::clone(&info));
+        state.all.push(Arc::clone(&info));
+        symbols.push(info);
     }
     for (name, parents) in &record.parsed.relations {
-        let Some(symbol) = record
-            .parsed
-            .symbols
+        let Some(symbol) = symbols
             .iter()
             .find(|symbol| symbol.name == *name && is_type_kind(&symbol.kind))
         else {
@@ -354,30 +405,57 @@ fn add_record(state: &mut IndexState, record: FileRecord) {
             state.subtypes.entry(parent.clone()).or_default().push(link.clone());
         }
     }
+    let file: Arc<str> = Arc::from(record.path.as_str());
     for (line, name) in &record.parsed.calls {
-        let list = state.callers.entry(name.clone()).or_default();
+        // entry(name.clone()) 对已有的名字也会白分配一次，先查再插。
+        if !state.callers.contains_key(name.as_str()) {
+            state.callers.insert(name.clone(), Vec::new());
+        }
+        let list = state.callers.get_mut(name.as_str()).unwrap();
         if list.len() < 240 {
             list.push(CallerLink {
-                file: record.path.clone(),
+                file: Arc::clone(&file),
                 line: *line,
             });
         }
     }
+    // 调用点已经进了 callers 表。文件记录里只留去重后的名字，摘除这个文件时按名字回头清理。
+    let distinct: Vec<(u32, String)> = {
+        let mut seen: HashSet<&str> = HashSet::new();
+        record
+            .parsed
+            .calls
+            .iter()
+            .filter(|(_, name)| seen.insert(name.as_str()))
+            .map(|(_, name)| (0, name.clone()))
+            .collect()
+    };
+    record.parsed.calls = distinct;
+    // 符号字符串已经进了 SymbolInfo，ParsedSymbol 再留一份就是整份副本。
+    record.parsed.symbols = Vec::new();
+    record.symbols = symbols;
     state.files.insert(record.path.clone(), record);
 }
 
-/// 按批摘除文件：全量符号表只整体扫一遍，整棵目录消失时不会每删一个文件就卡一下。
+/// 按批摘除文件。只清理这些文件自己涉及的名字，不再整表扫描 callers / subtypes；
+/// 一次改动几百个文件（切分支、pull）时，逐个文件整表扫描会把索引锁占上好几秒。
 fn remove_files(state: &mut IndexState, paths: impl IntoIterator<Item = String>) {
-    let mut ids: HashSet<String> = HashSet::new();
-    let mut names: Vec<String> = Vec::new();
-    let mut removed = HashSet::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut symbol_names: HashSet<String> = HashSet::new();
+    let mut call_names: HashSet<String> = HashSet::new();
+    let mut parent_names: HashSet<String> = HashSet::new();
     for path in paths {
         let Some(record) = state.files.remove(&path) else {
             continue;
         };
-        for symbol in &record.parsed.symbols {
-            ids.insert(symbol_id(&record.path, symbol));
-            names.push(symbol.name.clone());
+        for symbol in &record.symbols {
+            symbol_names.insert(symbol.name.clone());
+        }
+        for (_, name) in &record.parsed.calls {
+            call_names.insert(name.clone());
+        }
+        for (_, parents) in &record.parsed.relations {
+            parent_names.extend(parents.iter().cloned());
         }
         let base = base_name(&record.path);
         if let Some(list) = state.by_base.get_mut(&base) {
@@ -386,30 +464,43 @@ fn remove_files(state: &mut IndexState, paths: impl IntoIterator<Item = String>)
                 state.by_base.remove(&base);
             }
         }
-        removed.insert(path);
+        removed.push(path);
     }
-    if !removed.is_empty() {
-        for list in state.subtypes.values_mut() {
-            list.retain(|item| !removed.contains(&item.file));
-        }
-        state.subtypes.retain(|_, list| !list.is_empty());
-        for list in state.callers.values_mut() {
-            list.retain(|item| !removed.contains(&item.file));
-        }
-        state.callers.retain(|_, list| !list.is_empty());
-    }
-    if ids.is_empty() {
+    if removed.is_empty() {
         return;
     }
-    for name in names {
-        if let Some(list) = state.by_name.get_mut(&name) {
-            list.retain(|item| !ids.contains(&item.id));
+    // 删一两个文件时直接比字符串，比给整张符号表逐个算哈希快。
+    let removed_set: Option<HashSet<&str>> = (removed.len() > 8)
+        .then(|| removed.iter().map(|path| path.as_str()).collect());
+    let is_removed = |file: &str| match &removed_set {
+        Some(set) => set.contains(file),
+        None => removed.iter().any(|path| path == file),
+    };
+    for name in &parent_names {
+        if let Some(list) = state.subtypes.get_mut(name) {
+            list.retain(|item| !is_removed(&item.file));
             if list.is_empty() {
-                state.by_name.remove(&name);
+                state.subtypes.remove(name);
             }
         }
     }
-    state.all.retain(|item| !ids.contains(&item.id));
+    for name in &call_names {
+        if let Some(list) = state.callers.get_mut(name) {
+            list.retain(|item| !is_removed(&item.file));
+            if list.is_empty() {
+                state.callers.remove(name);
+            }
+        }
+    }
+    for name in &symbol_names {
+        if let Some(list) = state.by_name.get_mut(name) {
+            list.retain(|item| !is_removed(&item.file));
+            if list.is_empty() {
+                state.by_name.remove(name);
+            }
+        }
+    }
+    state.all.retain(|item| !is_removed(&item.file));
 }
 
 /// watcher 事件增量维护文件清单，让搜索与命令面板复用的缓存始终新鲜。
@@ -418,132 +509,210 @@ fn maintain_all_files(state: &mut IndexState, path: &str, abs_path: &Path) {
         return;
     }
     // 与 list_files 的 follow_links(false) 保持一致：符号链接不算文件。
+    let files = Arc::make_mut(&mut state.all_files);
     match fs::symlink_metadata(abs_path) {
         Ok(meta) if meta.is_file() => {
-            if let Err(pos) = state
-                .all_files
-                .binary_search_by(|probe| probe.as_str().cmp(path))
-            {
-                state.all_files.insert(pos, path.to_string());
+            if let Err(pos) = files.binary_search_by(|probe| probe.as_str().cmp(path)) {
+                files.insert(pos, path.to_string());
             }
         }
         Ok(meta) if meta.is_dir() => {
             // 目录新建/改名未必伴随每个子文件的事件，重扫该子树补齐。
             let prefix = format!("{path}/");
-            state.all_files.retain(|file| !file.starts_with(&prefix));
+            files.retain(|file| !file.starts_with(&prefix));
             for sub in list_files(abs_path) {
                 let full = format!("{prefix}{sub}");
-                if let Err(pos) = state.all_files.binary_search(&full) {
-                    state.all_files.insert(pos, full);
+                if let Err(pos) = files.binary_search(&full) {
+                    files.insert(pos, full);
                 }
             }
         }
         _ => {
             let prefix = format!("{path}/");
-            state
-                .all_files
-                .retain(|file| file != path && !file.starts_with(&prefix));
+            files.retain(|file| file != path && !file.starts_with(&prefix));
         }
     }
 }
 
-pub fn invalidate(app: &AppHandle, index: &Arc<Mutex<IndexState>>, paths: &[String]) {
-    let mut state = index.lock().unwrap();
-    let Some(root) = state.root.clone() else {
-        return;
+/// 一批文件系统事件要对索引做什么，只读索引状态就能算出来。
+struct PreparedChanges {
+    aliases: bool,
+    paths: Vec<String>,
+    /// 所在目录已经不存在的、已建索引的文件。
+    gone: Vec<String>,
+    /// 仍然存在的目录：目录新建、改名、检出替换只上报目录自身，需要重新列出里面的文件。
+    scan_dirs: Vec<String>,
+    /// 需要和磁盘对账的符号源文件。
+    candidates: std::collections::BTreeSet<String>,
+    /// 候选文件在索引里记录的 (mtime, size)，用来跳过没变的文件。
+    stamps: HashMap<String, (f64, u64)>,
+}
+
+enum Outcome {
+    Unchanged,
+    Remove,
+    // FileRecord 带着整份解析结果，直接放进枚举会让每个 Unchanged 也占两百多字节。
+    Update(Box<FileRecord>),
+}
+
+fn prepare_changes(state: &IndexState, root: &Path, paths: &[String]) -> PreparedChanges {
+    let mut prepared = PreparedChanges {
+        aliases: paths
+            .iter()
+            .any(|path| path == "tsconfig.json" || path == "jsconfig.json"),
+        paths: paths.to_vec(),
+        gone: Vec::new(),
+        scan_dirs: Vec::new(),
+        candidates: std::collections::BTreeSet::new(),
+        stamps: HashMap::new(),
     };
-    apply_changes(&mut state, &root, paths);
+    for path in paths {
+        if is_symbol_source(path) {
+            prepared.candidates.insert(path.clone());
+            continue;
+        }
+        let abs = root.join(path);
+        // 普通文件下面不可能有已建索引的子文件，不必为它扫描整个索引。
+        if fs::symlink_metadata(&abs).map(|meta| meta.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let prefix = format!("{path}/");
+        let indexed = state.files.keys().filter(|file| file.starts_with(&prefix));
+        if abs.is_dir() {
+            prepared.scan_dirs.push(path.clone());
+            prepared.candidates.extend(indexed.cloned());
+        } else {
+            prepared.gone.extend(indexed.cloned());
+        }
+    }
+    for path in &prepared.candidates {
+        if let Some(record) = state.files.get(path) {
+            prepared
+                .stamps
+                .insert(path.clone(), (record.mtime_ms, record.size));
+        }
+    }
+    prepared
+}
+
+/// 单个文件与磁盘对账：没变则跳过，变了重新解析，消失了则移除。不碰索引状态，可以并行、不持锁。
+fn evaluate_file(root: &Path, path: &str, known: Option<(f64, u64)>) -> Outcome {
+    let abs_path = root.join(path);
+    let Some((mtime, size)) = metadata_mtime(&abs_path) else {
+        return Outcome::Remove;
+    };
+    // 只看 mtime 会漏掉 cp -p / rsync -a 这类保留时间戳的替换，同时比较大小更稳。
+    if let Some((known_mtime, known_size)) = known {
+        if (known_mtime - mtime).abs() < 1.0 && known_size == size {
+            return Outcome::Unchanged;
+        }
+    }
+    if size > MAX_FILE_SIZE {
+        return Outcome::Remove;
+    }
+    let Ok(raw) = read_raw_file(&abs_path, MAX_FILE_SIZE as usize) else {
+        return Outcome::Unchanged;
+    };
+    if raw.binary {
+        // 文本文件变成二进制后，旧符号不能继续留在索引里。
+        return Outcome::Remove;
+    }
+    let text = text_from_buffer(&raw.buffer);
+    match parse_guarded(path, &text) {
+        Some(parsed) => Outcome::Update(Box::new(FileRecord {
+            path: path.to_string(),
+            mtime_ms: mtime,
+            size,
+            symbols: Vec::new(),
+            parsed,
+        })),
+        None => Outcome::Unchanged,
+    }
+}
+
+/// 解析器对奇怪输入出过 panic。放任它会带走建索引线程或 watcher 线程，
+/// 索引就永远停在"正在索引"；这里把它限制在单个文件上。
+fn parse_guarded(path: &str, text: &str) -> Option<types::ParsedFile> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parsers::parse_file(path, text))).ok()
+}
+
+fn resolve_changes(root: &Path, prepared: &PreparedChanges) -> Vec<(String, Outcome)> {
+    let mut candidates = prepared.candidates.clone();
+    for dir in &prepared.scan_dirs {
+        for file in list_files(&root.join(dir)) {
+            let rel = format!("{dir}/{file}");
+            if is_symbol_source(&rel) {
+                candidates.insert(rel);
+            }
+        }
+    }
+    let candidates: Vec<String> = candidates.into_iter().collect();
+    candidates
+        .into_par_iter()
+        .map(|path| {
+            let outcome = evaluate_file(root, &path, prepared.stamps.get(&path).copied());
+            (path, outcome)
+        })
+        .collect()
+}
+
+fn commit_changes(
+    state: &mut IndexState,
+    root: &Path,
+    prepared: &PreparedChanges,
+    outcomes: Vec<(String, Outcome)>,
+) {
+    if prepared.aliases {
+        state.aliases = load_path_aliases(root);
+    }
+    if state.files_ready {
+        for path in &prepared.paths {
+            maintain_all_files(state, path, &root.join(path));
+        }
+    }
+    let mut stale: Vec<String> = prepared.gone.clone();
+    let mut updates = Vec::new();
+    for (path, outcome) in outcomes {
+        match outcome {
+            Outcome::Unchanged => {}
+            Outcome::Remove => stale.push(path),
+            Outcome::Update(record) => {
+                stale.push(path);
+                updates.push(*record);
+            }
+        }
+    }
+    remove_files(state, stale);
+    for record in updates {
+        insert_record(state, record);
+    }
+}
+
+/// 读盘和解析不持索引锁：这期间跳转、悬停、符号搜索照常响应，只有最后合并结果那一小段要拿锁。
+pub fn invalidate(app: &AppHandle, index: &Arc<Mutex<IndexState>>, paths: &[String]) {
+    let (root, generation, prepared) = {
+        let state = crate::state::lock(index);
+        let Some(root) = state.root.clone() else {
+            return;
+        };
+        let prepared = prepare_changes(&state, &root, paths);
+        (root, state.generation, prepared)
+    };
+    let outcomes = resolve_changes(&root, &prepared);
+    let mut state = crate::state::lock(index);
+    if state.generation != generation {
+        return;
+    }
+    commit_changes(&mut state, &root, &prepared, outcomes);
     state.status.symbols = state.all.len();
     emit_status(app, &state);
 }
 
+#[cfg(test)]
 fn apply_changes(state: &mut IndexState, root: &Path, paths: &[String]) {
-    if paths.iter().any(|path| path == "tsconfig.json" || path == "jsconfig.json") {
-        state.aliases = load_path_aliases(root);
-    }
-    for path in paths {
-        if state.files_ready {
-            maintain_all_files(state, path, &root.join(path));
-        }
-    }
-    // 目录新建、改名、移到废纸篓只上报目录自身，子文件没有独立事件，整棵子树重新对账。
-    // 先处理目录：整棵消失的子树批量摘除后，同批的子文件删除事件就是空操作。
-    for path in paths {
-        if is_symbol_source(path) {
-            continue;
-        }
-        let prefix = format!("{path}/");
-        if root.join(path).is_dir() || state.files.keys().any(|file| file.starts_with(&prefix)) {
-            reconcile_subtree(state, root, path);
-        }
-    }
-    for path in paths {
-        if is_symbol_source(path) {
-            refresh_file(state, root, path);
-        }
-    }
-}
-
-fn reconcile_subtree(state: &mut IndexState, root: &Path, dir: &str) {
-    let prefix = format!("{dir}/");
-    let abs_dir = root.join(dir);
-    if !abs_dir.is_dir() {
-        let gone: Vec<String> = state
-            .files
-            .keys()
-            .filter(|file| file.starts_with(&prefix))
-            .cloned()
-            .collect();
-        remove_files(state, gone);
-        return;
-    }
-    let indexed: Vec<String> = state
-        .files
-        .keys()
-        .filter(|file| file.starts_with(&prefix))
-        .cloned()
-        .collect();
-    for file in indexed {
-        refresh_file(state, root, &file);
-    }
-    for file in list_files(&abs_dir) {
-        refresh_file(state, root, &format!("{prefix}{file}"));
-    }
-}
-
-/// 单个文件与磁盘对账：没变则跳过，变了重新解析，消失了则移除。
-fn refresh_file(state: &mut IndexState, root: &Path, path: &str) {
-    let abs_path = root.join(path);
-    if let Some(existing) = state.files.get(path).cloned() {
-        if let Some((mtime, size)) = metadata_mtime(&abs_path) {
-            // 只看 mtime 会漏掉 cp -p / rsync -a 这类保留时间戳的替换，同时比较大小更稳。
-            if (existing.mtime_ms - mtime).abs() < 1.0 && existing.size == size {
-                return;
-            }
-        }
-    }
-    match metadata_mtime(&abs_path) {
-            Some((mtime, size)) if size <= MAX_FILE_SIZE => {
-                let Ok(raw) = read_raw_file(&abs_path, MAX_FILE_SIZE as usize) else {
-                    return;
-                };
-                if raw.binary {
-                    return;
-                }
-                let text = text_from_buffer(&raw.buffer);
-                let parsed = parsers::parse_file(path, &text);
-                add_record(
-                    state,
-                    FileRecord {
-                        path: path.to_string(),
-                        mtime_ms: mtime,
-                        size,
-                        parsed,
-                    },
-                );
-            }
-            _ => remove_files(state, [path.to_string()]),
-        }
+    let prepared = prepare_changes(state, root, paths);
+    let outcomes = resolve_changes(root, &prepared);
+    commit_changes(state, root, &prepared, outcomes);
 }
 
 fn is_type_kind(kind: &str) -> bool {
@@ -560,6 +729,11 @@ fn is_type_kind(kind: &str) -> bool {
             | "component"
             | "object"
     )
+}
+
+/// 嵌套类型的 container 是 `Outer.Inner`；按类型名比较成员时只看最后一段。
+fn container_named(container: Option<&str>, name: &str) -> bool {
+    container.is_some_and(|value| value == name || value.rsplit('.').next() == Some(name))
 }
 
 /// 跳转高亮落在名字上，而不是整段方法体。
@@ -598,7 +772,8 @@ pub fn extract_word(line: &str, column: u32) -> String {
     let target = (column.saturating_sub(1)) as usize;
     let chars: Vec<char> = line.chars().collect();
     // column 是 Monaco 约定的 UTF-16 偏移，先换算成字符下标再取词。
-    let mut index = chars.len() - 1;
+    // 光标在行尾之后时 index 停在 chars.len()，下面的回退逻辑再决定取前面哪个词。
+    let mut index = chars.len();
     let mut utf16 = 0usize;
     for (i, ch) in chars.iter().enumerate() {
         if utf16 >= target {
@@ -616,8 +791,12 @@ pub fn extract_word(line: &str, column: u32) -> String {
     while end < chars.len() && is_word(chars[end]) {
         end += 1;
     }
-    if start == end && start > 0 {
-        start -= 1;
+    if start == end && index > 0 && is_word(chars[index - 1]) {
+        start = index - 1;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        end = index;
     }
     chars[start..end].iter().collect()
 }
@@ -677,14 +856,21 @@ fn import_target(state: &IndexState, file: &str, from: &str) -> Option<String> {
         return resolve_base(state, &base);
     }
     let slash = clean.replace('.', "/");
+    // 这些后缀是固定的，先算好再扫：每次跳转扫全表，但不应为每一行都分配一次字符串。
+    let suffix = format!("/{clean}");
+    let py = format!("/{clean}.py");
+    let slash_py = format!("/{slash}.py");
+    let init_py = format!("/{slash}/__init__.py");
+    let java = format!("/{slash}.java");
+    let kotlin = format!("/{slash}.kt");
     for candidate in state.files.keys() {
         if candidate == clean
-            || candidate.ends_with(&format!("/{clean}"))
-            || candidate.ends_with(&format!("/{clean}.py"))
-            || candidate.ends_with(&format!("/{slash}.py"))
-            || candidate.ends_with(&format!("/{slash}/__init__.py"))
-            || candidate.ends_with(&format!("/{slash}.java"))
-            || candidate.ends_with(&format!("/{slash}.kt"))
+            || candidate.ends_with(&suffix)
+            || candidate.ends_with(&py)
+            || candidate.ends_with(&slash_py)
+            || candidate.ends_with(&init_py)
+            || candidate.ends_with(&java)
+            || candidate.ends_with(&kotlin)
         {
             return Some(candidate.clone());
         }
@@ -722,9 +908,8 @@ fn resolve_import(state: &IndexState, req: &DefinitionRequest, word: &str) -> Op
     let Some(target_record) = state.files.get(&target) else {
         return Some(vec![file_location(&target)]);
     };
-    if let Some(symbol) = target_record.parsed.symbols.iter().find(|symbol| symbol.name == wanted) {
-        let info = symbol_info(target_record, symbol);
-        return Some(vec![location(&info)]);
+    if let Some(symbol) = target_record.symbols.iter().find(|symbol| symbol.name == wanted) {
+        return Some(vec![location(symbol)]);
     }
     Some(vec![file_location(&target)])
 }
@@ -772,7 +957,6 @@ fn type_from_signature(signature: &str, name: &str) -> Option<String> {
 
 fn enclosing_type_name(record: &FileRecord, line: u32) -> Option<String> {
     record
-        .parsed
         .symbols
         .iter()
         .filter(|symbol| is_type_kind(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
@@ -789,7 +973,7 @@ fn receiver_type(state: &IndexState, req: &DefinitionRequest) -> Option<String> 
     if receiver.chars().next().is_some_and(|ch| ch.is_uppercase()) {
         return Some(receiver.clone());
     }
-    let field = record.parsed.symbols.iter().find(|symbol| {
+    let field = record.symbols.iter().find(|symbol| {
         symbol.name == *receiver
             && matches!(symbol.kind.as_str(), "field" | "property" | "variable" | "constant")
     })?;
@@ -852,7 +1036,11 @@ fn named_binding(state: &IndexState, word: &str) -> Vec<SymbolLocation> {
     let Some(symbols) = state.by_name.get(word) else {
         return Vec::new();
     };
-    let visible: Vec<&SymbolInfo> = symbols.iter().filter(|symbol| bare_name(symbol)).collect();
+    let visible: Vec<&SymbolInfo> = symbols
+        .iter()
+        .map(|symbol| symbol.as_ref())
+        .filter(|symbol| bare_name(symbol))
+        .collect();
     if single_binding(&visible) {
         locations_of(&visible)
     } else {
@@ -864,7 +1052,13 @@ fn type_symbols<'a>(state: &'a IndexState, type_name: &str) -> Vec<&'a SymbolInf
     state
         .by_name
         .get(type_name)
-        .map(|symbols| symbols.iter().filter(|symbol| is_type_kind(&symbol.kind)).collect())
+        .map(|symbols| {
+            symbols
+                .iter()
+                .map(|symbol| symbol.as_ref())
+                .filter(|symbol| is_type_kind(&symbol.kind))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -882,6 +1076,7 @@ fn visible_types<'a>(state: &'a IndexState, type_name: &str, from_file: &str) ->
             if let Some(symbols) = state.by_name.get(wanted) {
                 let imported: Vec<&SymbolInfo> = symbols
                     .iter()
+                    .map(|symbol| symbol.as_ref())
                     .filter(|symbol| symbol.file == target && is_type_kind(&symbol.kind))
                     .collect();
                 if !imported.is_empty() {
@@ -916,7 +1111,7 @@ fn visible_types<'a>(state: &'a IndexState, type_name: &str, from_file: &str) ->
             symbol
                 .package_name
                 .as_deref()
-                .is_some_and(|package| stars.iter().any(|star| *star == package))
+                .is_some_and(|package| stars.contains(&package))
         })
         .collect();
     if starred.len() == 1 {
@@ -937,6 +1132,7 @@ fn visible_values<'a>(state: &'a IndexState, word: &str, from_file: &str) -> Vec
     };
     let values: Vec<&SymbolInfo> = symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .filter(|symbol| {
             symbol.container.is_none()
                 && matches!(symbol.kind.as_str(), "function" | "procedure" | "constant" | "variable")
@@ -987,9 +1183,10 @@ fn member_locations(
     };
     let hits: Vec<&SymbolInfo> = symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .filter(|symbol| {
             types.iter().any(|owner| {
-                symbol.container.as_deref() == Some(owner.name.as_str()) && owner.file == symbol.file
+                container_named(symbol.container.as_deref(), &owner.name) && owner.file == symbol.file
             })
         })
         .collect();
@@ -1007,7 +1204,11 @@ fn statement_locations(state: &IndexState, word: &str, receiver: &str) -> Vec<Sy
     let Some(symbols) = state.by_name.get(word) else {
         return Vec::new();
     };
-    let mut hits: Vec<&SymbolInfo> = symbols.iter().filter(|symbol| symbol.kind == "statement").collect();
+    let mut hits: Vec<&SymbolInfo> = symbols
+        .iter()
+        .map(|symbol| symbol.as_ref())
+        .filter(|symbol| symbol.kind == "statement")
+        .collect();
     if hits.is_empty() {
         return Vec::new();
     }
@@ -1030,10 +1231,10 @@ fn statement_locations(state: &IndexState, word: &str, receiver: &str) -> Vec<Sy
 }
 
 fn enclosing_type_names(record: &FileRecord, line: u32) -> Vec<String> {
-    let mut types: Vec<&types::ParsedSymbol> = record
-        .parsed
+    let mut types: Vec<&SymbolInfo> = record
         .symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .filter(|symbol| is_type_kind(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
         .collect();
     types.sort_by_key(|symbol| symbol.end_line.saturating_sub(symbol.line));
@@ -1041,38 +1242,38 @@ fn enclosing_type_names(record: &FileRecord, line: u32) -> Vec<String> {
 }
 
 fn declaration_at(record: &FileRecord, word: &str, line: u32, column: u32) -> Option<SymbolLocation> {
-    let symbol = record.parsed.symbols.iter().find(|symbol| {
+    let symbol = record.symbols.iter().find(|symbol| {
         symbol.name == word
             && symbol.line == line
             && column >= symbol.column
             && column <= symbol.column + symbol.name.encode_utf16().count() as u32
     })?;
-    Some(location(&symbol_info(record, symbol)))
+    Some(location(symbol))
 }
 
 /// 当前类的成员，以及本文件顶层的声明。别的类里的同名方法不在作用域里。
 fn in_scope_locations(record: &FileRecord, word: &str, line: u32) -> Vec<SymbolLocation> {
     for type_name in enclosing_type_names(record, line) {
-        let members: Vec<&types::ParsedSymbol> = record
-            .parsed
+        let members: Vec<&SymbolInfo> = record
             .symbols
             .iter()
-            .filter(|symbol| symbol.name == word && symbol.container.as_deref() == Some(type_name.as_str()))
+            .map(|symbol| symbol.as_ref())
+            .filter(|symbol| symbol.name == word && container_named(symbol.container.as_deref(), &type_name))
             .collect();
         if !members.is_empty() {
             let mut chosen: Vec<SymbolLocation> = members
                 .iter()
-                .map(|symbol| location(&symbol_info(record, symbol)))
+                .map(|symbol| location(symbol))
                 .collect();
             by_line(&mut chosen);
             chosen.truncate(6);
             return chosen;
         }
     }
-    let file_level: Vec<&types::ParsedSymbol> = record
-        .parsed
+    let file_level: Vec<&SymbolInfo> = record
         .symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .filter(|symbol| symbol.name == word && symbol.container.is_none())
         .collect();
     if file_level.is_empty() {
@@ -1082,7 +1283,7 @@ fn in_scope_locations(record: &FileRecord, word: &str, line: u32) -> Vec<SymbolL
     if file_level.len() == 1 || file_level.iter().all(|symbol| symbol.kind == kind) {
         let mut chosen: Vec<SymbolLocation> = file_level
             .iter()
-            .map(|symbol| location(&symbol_info(record, symbol)))
+            .map(|symbol| location(symbol))
             .collect();
         by_line(&mut chosen);
         chosen.truncate(6);
@@ -1145,7 +1346,7 @@ pub fn definition(state: &IndexState, req: &DefinitionRequest) -> Vec<SymbolLoca
     if types.is_empty() && !values.is_empty() {
         return locations_of(&values);
     }
-    if state.by_name.get(&word).is_none() {
+    if !state.by_name.contains_key(&word) {
         return filename_fallback(state, &word);
     }
     Vec::new()
@@ -1252,11 +1453,11 @@ pub fn type_hierarchy(state: &IndexState, req: &DefinitionRequest) -> TypeHierar
     }
 }
 
-fn enclosing_callable(record: &FileRecord, line: u32) -> Option<&types::ParsedSymbol> {
+fn enclosing_callable(record: &FileRecord, line: u32) -> Option<&SymbolInfo> {
     record
-        .parsed
         .symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .filter(|symbol| is_callable(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
         .min_by_key(|symbol| symbol.end_line.saturating_sub(symbol.line))
 }
@@ -1273,7 +1474,7 @@ pub fn call_focus(state: &IndexState, req: &DefinitionRequest) -> Option<CallFoc
     let located = definition(state, req);
     if let Some(item) = located.iter().find(|item| is_callable(&item.kind)) {
         if let Some(record) = state.files.get(&item.file) {
-            if let Some(symbol) = record.parsed.symbols.iter().find(|symbol| {
+            if let Some(symbol) = record.symbols.iter().find(|symbol| {
                 symbol.name == word && symbol.line == item.line && is_callable(&symbol.kind)
             }) {
                 return Some(CallFocus {
@@ -1394,7 +1595,7 @@ pub fn answer_call(state: &IndexState, req: &DefinitionRequest, body: &str) -> C
         .map(|list| {
             list.iter()
                 .map(|item| SearchMatch {
-                    file: item.file.clone(),
+                    file: item.file.to_string(),
                     line: item.line,
                     column: 1,
                     end_column: 1,
@@ -1426,11 +1627,15 @@ pub fn finish_calls(
         if symbol.line == focus.line && item.file == focus.file && symbol.name == focus.name {
             continue;
         }
+        // 调用表按「名字(」收录，同名方法的声明行也在里面，那是声明，不是调用。
+        if symbol.name == focus.name && symbol.line == item.line {
+            continue;
+        }
         let key = format!("{}:{}:{}", item.file, symbol.line, symbol.name);
         if !seen.insert(key) {
             continue;
         }
-        callers.push(location(&symbol_info(record, symbol)));
+        callers.push(location(symbol));
         if callers.len() >= 60 {
             break;
         }
@@ -1448,6 +1653,10 @@ pub fn finish_calls(
         };
         for item in definition(state, &request) {
             if !is_callable(&item.kind) {
+                continue;
+            }
+            // 方法体从声明行开始截取，声明里的方法名会解析回方法自己，不是它调用了自己。
+            if item.file == focus.file && item.line == focus.line {
                 continue;
             }
             let key = format!("{}:{}:{}", item.file, item.line, name);
@@ -1482,8 +1691,8 @@ fn word_bounds(line: &str, column: u32) -> (u32, u32) {
     utf16_at[chars.len()] = acc;
     let target = column.saturating_sub(1) as usize;
     let mut index = chars.len().saturating_sub(1);
-    for i in 0..chars.len() {
-        if utf16_at[i] >= target {
+    for (i, &offset) in utf16_at.iter().take(chars.len()).enumerate() {
+        if offset >= target {
             index = i;
             break;
         }
@@ -1516,9 +1725,9 @@ pub fn hover(state: &IndexState, req: &DefinitionRequest) -> Option<HoverResult>
     let first = locations.first()?;
     let record = state.files.get(&first.file)?;
     let parsed = record
-        .parsed
         .symbols
         .iter()
+        .map(|symbol| symbol.as_ref())
         .find(|symbol| symbol.line == first.line && symbol.column == first.column);
     let kind = parsed.map(|symbol| symbol.kind.as_str()).unwrap_or(first.kind.as_str());
     let container = parsed.and_then(|symbol| symbol.container.clone()).or_else(|| first.container.clone());
@@ -1561,17 +1770,16 @@ pub fn document_symbols(state: &IndexState, file: &str) -> Vec<SymbolInfo> {
         .get(file)
         .map(|record| {
             record
-                .parsed
                 .symbols
                 .iter()
-                .map(|symbol| symbol_info(record, symbol))
+                .map(|symbol| (**symbol).clone())
                 .collect()
         })
         .unwrap_or_default()
 }
 
 /// query 需预先小写化；target 流式扫描，不做任何堆分配。
-fn fuzzy_score(query: &[char], target: &str) -> Option<i32> {
+fn fuzzy_score(query: &[char], target: impl Iterator<Item = char>) -> Option<i32> {
     if query.is_empty() {
         return Some(0);
     }
@@ -1579,7 +1787,7 @@ fn fuzzy_score(query: &[char], target: &str) -> Option<i32> {
     let mut qi = 0usize;
     let mut previous: Option<usize> = None;
     let mut prev_char: Option<char> = None;
-    for (index, ch) in target.chars().enumerate() {
+    for (index, ch) in target.enumerate() {
         let lowered = if ch.is_ascii() {
             ch.to_ascii_lowercase()
         } else {
@@ -1619,39 +1827,54 @@ pub fn workspace_symbols(state: &IndexState, query: &str, limit: usize) -> Vec<S
     }
     let query: Vec<char> = query.to_lowercase().chars().collect();
     let limit = limit.min(200);
-    // 只留前 limit 名。短查询会命中几乎所有符号，全量收集再排序会按符号总数放大。
-    let mut best: std::collections::BinaryHeap<std::cmp::Reverse<(i32, std::cmp::Reverse<usize>)>> =
-        std::collections::BinaryHeap::with_capacity(limit + 1);
-    for (index, symbol) in state.all.iter().enumerate() {
-        let Some(score) = fuzzy_score(&query, &symbol.search_key) else {
-            continue;
-        };
-        let candidate = std::cmp::Reverse((score, std::cmp::Reverse(index)));
-        if best.len() < limit {
-            best.push(candidate);
-            continue;
-        }
-        if let Some(std::cmp::Reverse((worst, std::cmp::Reverse(worst_index)))) = best.peek() {
-            if score > *worst || (score == *worst && index < *worst_index) {
-                best.pop();
-                best.push(candidate);
-            }
-        }
-    }
-    let mut ranked: Vec<(i32, usize)> = best
-        .into_iter()
-        .map(|std::cmp::Reverse((score, std::cmp::Reverse(index)))| (score, index))
-        .collect();
-    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let score_of = |symbol: &SymbolInfo| {
+        // 等价于对 "名字 容器 文件" 拼接串打分，但不必为每个符号常驻一份拼接串。
+        let key = symbol
+            .name
+            .chars()
+            .chain(std::iter::once(' '))
+            .chain(symbol.container.as_deref().unwrap_or("").chars())
+            .chain(std::iter::once(' '))
+            .chain(symbol.file.chars());
+        fuzzy_score(&query, key)
+    };
+    let better = |a: &(i32, usize), b: &(i32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+    const CHUNK: usize = 4096;
+    // 每块只留自己的前 limit 名：短查询会命中几乎所有符号，全量收集再排序会按符号总数放大。
+    let top_of_chunk = |(chunk_index, chunk): (usize, &[Arc<SymbolInfo>])| {
+        let mut local: Vec<(i32, usize)> = chunk
+            .iter()
+            .enumerate()
+            .filter_map(|(offset, symbol)| {
+                score_of(symbol).map(|score| (score, chunk_index * CHUNK + offset))
+            })
+            .collect();
+        local.sort_by(better);
+        local.truncate(limit);
+        local
+    };
+    // 符号表有几十万项时单线程要扫上百毫秒，期间还占着索引锁；按块并行后各核分摊。
+    let mut ranked: Vec<(i32, usize)> = if state.all.len() >= 20_000 {
+        state
+            .all
+            .par_chunks(CHUNK)
+            .enumerate()
+            .flat_map_iter(top_of_chunk)
+            .collect()
+    } else {
+        state.all.chunks(CHUNK).enumerate().flat_map(top_of_chunk).collect()
+    };
+    ranked.sort_by(better);
+    ranked.truncate(limit);
     ranked
         .into_iter()
-        .map(|(_, index)| state.all[index].clone())
+        .map(|(_, index)| (*state.all[index]).clone())
         .collect()
 }
 
 pub struct ReferencePlan {
     pub root: PathBuf,
-    pub files: Option<Vec<String>>,
+    pub files: Option<Arc<Vec<String>>>,
     pub word: String,
     decl_file: Option<String>,
     kind: String,
@@ -1693,7 +1916,7 @@ pub fn plan_references(state: &IndexState, req: &DefinitionRequest) -> Option<Re
     Some(ReferencePlan {
         root,
         files: if state.files_ready {
-            Some(state.all_files.clone())
+            Some(Arc::clone(&state.all_files))
         } else {
             None
         },
@@ -1763,20 +1986,25 @@ mod tests {
 
     #[test]
     fn fuzzy_score_bonuses() {
-        assert_eq!(fuzzy_score(&q("foo"), "foo"), Some(74));
-        assert_eq!(fuzzy_score(&q("foo"), "FOO"), Some(74));
-        assert_eq!(fuzzy_score(&q("fb"), "fooBar"), Some(54));
-        assert_eq!(fuzzy_score(&q("fb"), "fBar"), Some(64));
-        assert_eq!(fuzzy_score(&q("sb"), "src/bar"), Some(58));
-        assert_eq!(fuzzy_score(&q(""), "anything"), Some(0));
-        assert_eq!(fuzzy_score(&q("xyz"), "foo"), None);
-        assert_eq!(fuzzy_score(&q("fo"), "oof"), None);
+        assert_eq!(fuzzy_score(&q("foo"), "foo".chars()), Some(74));
+        assert_eq!(fuzzy_score(&q("foo"), "FOO".chars()), Some(74));
+        assert_eq!(fuzzy_score(&q("fb"), "fooBar".chars()), Some(54));
+        assert_eq!(fuzzy_score(&q("fb"), "fBar".chars()), Some(64));
+        assert_eq!(fuzzy_score(&q("sb"), "src/bar".chars()), Some(58));
+        assert_eq!(fuzzy_score(&q(""), "anything".chars()), Some(0));
+        assert_eq!(fuzzy_score(&q("xyz"), "foo".chars()), None);
+        assert_eq!(fuzzy_score(&q("fo"), "oof".chars()), None);
     }
 
     #[test]
     fn extract_word_uses_utf16_columns() {
         assert_eq!(extract_word("hello world", 1), "hello");
         assert_eq!(extract_word("hello world", 7), "world");
+        assert_eq!(extract_word("hello world", 6), "hello");
+        assert_eq!(extract_word("hello world", 12), "world");
+        assert_eq!(extract_word("hello ", 7), "");
+        assert_eq!(extract_word("hello ", 6), "hello");
+        assert_eq!(extract_word("hello", 6), "hello");
         assert_eq!(extract_word("你好 world", 1), "你好");
         assert_eq!(extract_word("你好 world", 4), "world");
         assert_eq!(extract_word("a😀b", 4), "b");
@@ -1792,7 +2020,7 @@ mod tests {
         fs::write(dir.join("src/b.rs"), "fn b() {}").unwrap();
         let mut state = IndexState {
             root: Some(dir.clone()),
-            all_files: vec!["src/a.rs".into(), "src/b.rs".into()],
+            all_files: Arc::new(vec!["src/a.rs".into(), "src/b.rs".into()]),
             files_ready: true,
             ..Default::default()
         };
@@ -1800,20 +2028,20 @@ mod tests {
         fs::write(dir.join("src/c.rs"), "fn c() {}").unwrap();
         maintain_all_files(&mut state, "src/c.rs", &dir.join("src/c.rs"));
         maintain_all_files(&mut state, "src/c.rs", &dir.join("src/c.rs"));
-        assert_eq!(state.all_files, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
+        assert_eq!(*state.all_files, vec!["src/a.rs", "src/b.rs", "src/c.rs"]);
 
         fs::remove_file(dir.join("src/a.rs")).unwrap();
         maintain_all_files(&mut state, "src/a.rs", &dir.join("src/a.rs"));
-        assert_eq!(state.all_files, vec!["src/b.rs", "src/c.rs"]);
+        assert_eq!(*state.all_files, vec!["src/b.rs", "src/c.rs"]);
 
         fs::create_dir_all(dir.join("lib")).unwrap();
         fs::write(dir.join("lib/d.rs"), "fn d() {}").unwrap();
         maintain_all_files(&mut state, "lib", &dir.join("lib"));
-        assert_eq!(state.all_files, vec!["lib/d.rs", "src/b.rs", "src/c.rs"]);
+        assert_eq!(*state.all_files, vec!["lib/d.rs", "src/b.rs", "src/c.rs"]);
 
         fs::remove_dir_all(dir.join("src")).unwrap();
         maintain_all_files(&mut state, "src", &dir.join("src"));
-        assert_eq!(state.all_files, vec!["lib/d.rs"]);
+        assert_eq!(*state.all_files, vec!["lib/d.rs"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1854,7 +2082,7 @@ mod tests {
         assert!(!state.files.contains_key("src/a/X.java"));
         assert_eq!(state.all.len(), 2);
         assert!(state.all.iter().all(|symbol| symbol.file.starts_with("src/b/")));
-        assert_eq!(state.all_files, vec!["src/b/X.java", "src/b/inner/Y.java"]);
+        assert_eq!(*state.all_files, vec!["src/b/X.java", "src/b/inner/Y.java"]);
 
         // 新建目录后往里写文件：目录事件先到，同样要补上索引。
         fs::create_dir_all(dir.join("src/c")).unwrap();
@@ -1869,7 +2097,7 @@ mod tests {
         apply(&mut state, &dir, &["src/b", "src/b/inner/Y.java"]);
         assert_eq!(state.files.len(), 1);
         assert!(state.all.iter().all(|symbol| symbol.file == "src/c/Z.java"));
-        assert_eq!(state.all_files, vec!["src/c/Z.java"]);
+        assert_eq!(*state.all_files, vec!["src/c/Z.java"]);
         assert_consistent(&state);
 
         // git checkout 替换目录：同批里既有目录事件也有子文件事件。
@@ -1899,7 +2127,7 @@ mod tests {
 
         apply(&mut state, &dir, &["src/X.java"]);
         assert_eq!(state.all.len(), 1);
-        assert_eq!(state.all[0].id, before.id);
+        assert_eq!(state.all[0].id(), before.id());
 
         // git checkout 这类"先删后建"会在同一批里同时报旧文件删除和新文件创建。
         fs::remove_file(&file).unwrap();
@@ -2058,6 +2286,113 @@ mod tests {
     }
 
     #[test]
+    fn hover_keeps_docs_after_the_parsed_copy_is_dropped() {
+        let dir = temp_workspace("hover-doc");
+        fs::write(
+            dir.join("src/A.java"),
+            "class A {\n    /** 说明 */\n    void run() {\n    }\n}\n",
+        )
+        .unwrap();
+        let mut state = IndexState {
+            root: Some(dir.clone()),
+            files_ready: true,
+            ..Default::default()
+        };
+        apply(&mut state, &dir, &["src/A.java"]);
+        let result = hover(
+            &state,
+            &DefinitionRequest {
+                file: "src/A.java".into(),
+                line: 3,
+                column: 10,
+                word: "run".into(),
+                line_text: "    void run() {".into(),
+                receiver: None,
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let contents = result.expect("hover 应该命中方法声明").contents.join("\n");
+        assert!(contents.contains("说明"), "{contents}");
+    }
+
+    #[test]
+    fn cached_files_are_reused_only_when_the_stamp_matches() {
+        let dir = temp_workspace("cache-reuse");
+        let file = dir.join("src/A.java");
+        fs::write(&file, "class A {}").unwrap();
+        let metadata = fs::metadata(&file).unwrap();
+        let mtime = crate::files::mtime_ms(&metadata);
+        let size = metadata.len();
+        let parsed = types::ParsedFile {
+            language: "java".into(),
+            ..Default::default()
+        };
+        let batch = vec!["src/A.java".to_string(), "src/missing.java".to_string()];
+
+        let mut cached = HashMap::new();
+        cached.insert(
+            "src/A.java".to_string(),
+            cache::CachedFile {
+                mtime_ms: mtime,
+                size,
+                parsed: parsed.clone(),
+            },
+        );
+        let (reused, pending) = take_cached(&dir, &batch, &mut cached);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].path, "src/A.java");
+        assert_eq!(pending, vec!["src/missing.java".to_string()]);
+
+        // 时间戳对不上就重新解析，不能拿旧符号糊弄。
+        let mut cached = HashMap::new();
+        cached.insert(
+            "src/A.java".to_string(),
+            cache::CachedFile {
+                mtime_ms: mtime - 5000.0,
+                size,
+                parsed,
+            },
+        );
+        let (reused, pending) = take_cached(&dir, &batch, &mut cached);
+        assert!(reused.is_empty());
+        assert_eq!(pending, batch);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_class_members_resolve_inside_their_scope() {
+        let dir = temp_workspace("nested");
+        fs::write(
+            dir.join("src/Outer.java"),
+            "package app;\n\nclass Outer {\n    class Inner {\n        void helper() {\n        }\n\n        void run() {\n            helper();\n        }\n    }\n}\n",
+        )
+        .unwrap();
+        let mut state = IndexState {
+            root: Some(dir.clone()),
+            files_ready: true,
+            ..Default::default()
+        };
+        apply(&mut state, &dir, &["src/Outer.java"]);
+        let hits = definition(
+            &state,
+            &DefinitionRequest {
+                file: "src/Outer.java".into(),
+                line: 9,
+                column: 13,
+                word: "helper".into(),
+                line_text: "            helper();".into(),
+                receiver: None,
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].line, 5);
+        assert_eq!(hits[0].container.as_deref(), Some("Outer.Inner"));
+    }
+
+    #[test]
     fn definition_uses_the_binding_not_another_symbol_with_the_same_name() {
         let dir = temp_workspace("binding");
         fs::create_dir_all(dir.join("src/app")).unwrap();
@@ -2202,9 +2537,68 @@ mod tests {
         assert!(state
             .callers
             .get("save")
-            .is_some_and(|calls| calls.iter().any(|call| call.file == "src/Job.java")));
+            .is_some_and(|calls| calls.iter().any(|call| &*call.file == "src/Job.java")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn call_hierarchy_ignores_declarations_and_the_method_itself() {
+        let dir = temp_workspace("call-declarations");
+        fs::write(
+            dir.join("src/A.java"),
+            "package app;\n\nclass A {\n    void save() {\n        helper();\n    }\n    void helper() {\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/B.java"),
+            "package app;\n\nclass B {\n    void save() {\n    }\n}\n",
+        )
+        .unwrap();
+        let mut state = IndexState {
+            root: Some(dir.clone()),
+            files_ready: true,
+            ..Default::default()
+        };
+        apply(&mut state, &dir, &["src/A.java", "src/B.java"]);
+        let req = DefinitionRequest {
+            file: "src/A.java".into(),
+            line: 4,
+            column: 10,
+            word: "save".into(),
+            line_text: "    void save() {".into(),
+            receiver: None,
+        };
+        let body = "    void save() {\n        helper();\n    }";
+        let result = answer_call(&state, &req, body);
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(result.callers.is_empty(), "同名方法的声明不是调用者：{:?}", result.callers);
+        let callees: Vec<(&str, u32)> = result
+            .callees
+            .iter()
+            .map(|item| (item.file.as_str(), item.line))
+            .collect();
+        assert_eq!(callees, vec![("src/A.java", 7)], "只应有 helper，不含 save 自己");
+    }
+
+    #[test]
+    fn resetting_the_index_drops_callers_and_subtypes() {
+        let dir = temp_workspace("stale-tables");
+        fs::write(dir.join("src/Job.java"), "class Job extends Base {\n    void run() {\n        save();\n    }\n}\n").unwrap();
+        let mut state = IndexState {
+            root: Some(dir.clone()),
+            files_ready: true,
+            ..Default::default()
+        };
+        apply(&mut state, &dir, &["src/Job.java"]);
+        assert!(!state.callers.is_empty() && !state.subtypes.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+
+        reset_tables(&mut state);
+        assert!(state.callers.is_empty(), "{:?}", state.callers.keys().collect::<Vec<_>>());
+        assert!(state.subtypes.is_empty());
+        assert!(state.files.is_empty() && state.by_name.is_empty() && state.all.is_empty());
     }
 
     fn match_at(file: &str, text: &str) -> crate::types::SearchMatch {
@@ -2232,14 +2626,14 @@ mod tests {
 
     fn assert_consistent(state: &IndexState) {
         for symbol in &state.all {
-            assert!(state.files.contains_key(&symbol.file), "悬空符号 {}", symbol.id);
+            assert!(state.files.contains_key(&symbol.file), "悬空符号 {}", symbol.id());
         }
         let mut listed = 0;
         for (name, symbols) in &state.by_name {
             assert!(!symbols.is_empty(), "空的名字桶 {name}");
             for symbol in symbols {
                 assert_eq!(&symbol.name, name);
-                assert!(state.files.contains_key(&symbol.file), "名字桶里的悬空符号 {}", symbol.id);
+                assert!(state.files.contains_key(&symbol.file), "名字桶里的悬空符号 {}", symbol.id());
             }
             listed += symbols.len();
         }
@@ -2251,5 +2645,191 @@ mod tests {
                 assert!(state.files.contains_key(file));
             }
         }
+    }
+
+    fn rss_mb() -> u64 {
+        std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            / 1024
+    }
+
+    /// 手动基准，不参与常规测试：
+    /// GLANCE_BENCH_ROOT=/path/to/repo cargo test --release --offline bench_ -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_index_and_search() {
+        use std::time::Instant;
+        let Ok(root) = std::env::var("GLANCE_BENCH_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let base_rss = rss_mb();
+
+        let started = Instant::now();
+        let all_files = list_files(&root);
+        println!("list_files    {} files  {:?}  rss {} MB", all_files.len(), started.elapsed(), rss_mb());
+
+        let candidates: Vec<String> = all_files
+            .iter()
+            .filter(|file| is_symbol_source(file))
+            .take(MAX_FILES)
+            .cloned()
+            .collect();
+        let started = Instant::now();
+        let mut state = IndexState::default();
+        let cache_path = std::env::temp_dir().join(format!("glance-bench-index-{}.bin", std::process::id()));
+        let mut writer = cache::Writer::create(&cache_path, &root);
+        for batch in candidates.chunks(96) {
+            for record in parse_batch(&root, batch) {
+                if let Some(writer) = writer.as_mut() {
+                    writer.write(&record);
+                }
+                add_record(&mut state, record);
+            }
+        }
+        if let Some(writer) = writer {
+            writer.finish();
+        }
+        println!(
+            "index         {} source files  {} symbols  {:?}  rss {} MB (+{} MB over start)",
+            state.files.len(),
+            state.all.len(),
+            started.elapsed(),
+            rss_mb(),
+            rss_mb().saturating_sub(base_rss)
+        );
+
+        let size_mb = std::fs::metadata(&cache_path).map(|meta| meta.len()).unwrap_or(0) / 1_000_000;
+        let started = Instant::now();
+        let cached = cache::load(&cache_path, &root).unwrap_or_default();
+        let load_elapsed = started.elapsed();
+        let started = Instant::now();
+        let mut warm = IndexState::default();
+        let mut reused = 0usize;
+        for (path, entry) in cached {
+            reused += 1;
+            add_record(
+                &mut warm,
+                FileRecord {
+                    path,
+                    mtime_ms: entry.mtime_ms,
+                    size: entry.size,
+                    symbols: Vec::new(),
+                    parsed: entry.parsed,
+                },
+            );
+        }
+        println!(
+            "reopen        {} files  cache {} MB  load {:?}  rebuild {:?}  symbols {}",
+            reused,
+            size_mb,
+            load_elapsed,
+            started.elapsed(),
+            warm.all.len()
+        );
+        drop(warm);
+        let _ = std::fs::remove_file(&cache_path);
+
+        let calls: usize = state.files.values().map(|record| record.parsed.calls.len()).sum();
+        let call_bytes: usize = state
+            .files
+            .values()
+            .flat_map(|record| record.parsed.calls.iter())
+            .map(|(_, name)| 32 + name.len() + 16)
+            .sum();
+        let caller_links: usize = state.callers.values().map(|list| list.len()).sum();
+        let caller_bytes: usize = state
+            .callers
+            .iter()
+            .map(|(name, list)| 24 + name.len() + 16 + list.iter().map(|item| 32 + item.file.len() + 16).sum::<usize>())
+            .sum();
+        let symbol_bytes: usize = state
+            .all
+            .iter()
+            .map(|item| {
+                item.id().len()
+                    + item.name.len()
+                    + item.kind.len()
+                    + item.file.len()
+                    + item.signature.len()
+                    + item.doc.as_ref().map(|doc| doc.len()).unwrap_or(0)
+                    + item.language.len()
+                    + item.container.as_ref().map(|c| c.len()).unwrap_or(0)
+                    + 12 * 16
+                    + 120
+            })
+            .sum();
+        let field = |pick: &dyn Fn(&SymbolInfo) -> usize| {
+            state.all.iter().map(|symbol| pick(symbol)).sum::<usize>() / 1_000_000
+        };
+        println!(
+            "symbol fields (MB, one copy)  doc {}  signature {}  id {}  file {}  name {}  container {}",
+            field(&|s| s.doc.as_ref().map(|d| d.len()).unwrap_or(0)),
+            field(&|s| s.signature.len()),
+            field(&|s| s.id().len()),
+            field(&|s| s.file.len()),
+            field(&|s| s.name.len()),
+            field(&|s| s.container.as_ref().map(|c| c.len()).unwrap_or(0)),
+        );
+        let doc_symbols = state.all.iter().filter(|s| s.doc.is_some()).count();
+        println!("symbols with doc {} / {}", doc_symbols, state.all.len());
+        println!(
+            "memory model  parsed.calls {} entries ~{} MB | callers {} links ~{} MB | one copy of symbols ~{} MB (x3 stored)",
+            calls,
+            call_bytes / 1_000_000,
+            caller_links,
+            caller_bytes / 1_000_000,
+            symbol_bytes / 1_000_000
+        );
+        let started = Instant::now();
+        for _ in 0..20 {
+            let _ = workspace_symbols(&state, "service", 100);
+        }
+        println!("workspace_symbols x20  {:?}", started.elapsed());
+
+        // 模拟 git checkout 一次改动 N 个文件：把记录的时间戳作废，让增量更新必须重新解析。
+        let paths: Vec<String> = state.files.keys().take(500).cloned().collect();
+        for path in &paths {
+            state.files.get_mut(path).unwrap().mtime_ms = -1.0;
+        }
+        let started = Instant::now();
+        apply_changes(&mut state, &root, &paths);
+        println!("incremental   {} changed files  {:?}", paths.len(), started.elapsed());
+
+        let files = Arc::new(all_files);
+        for query in ["return", "zzzNotInAnyFile12345"] {
+            let options = crate::types::SearchOptions {
+                query: query.to_string(),
+                case_sensitive: false,
+                whole_word: false,
+                regex: false,
+                include: String::new(),
+                exclude: String::new(),
+            };
+            let mut times = Vec::new();
+            let mut hits = 0;
+            for _ in 0..3 {
+                let started = Instant::now();
+                let result = crate::search::search_files(
+                    &root,
+                    &options,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    Some(files.clone()),
+                );
+                hits = result.matches.len();
+                times.push(started.elapsed());
+            }
+            times.sort();
+            println!("search '{query}'  {hits} hits  median {:?}  (all {:?})", times[1], times);
+        }
+        let started = Instant::now();
+        for _ in 0..20 {
+            let _ = files.as_ref().clone();
+        }
+        println!("file list clone x20  {:?}", started.elapsed());
     }
 }

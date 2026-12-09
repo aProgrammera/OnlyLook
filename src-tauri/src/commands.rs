@@ -1,4 +1,6 @@
-use crate::files::{list_dir as list_dir_internal, read_workspace_file, safe_join};
+use crate::files::{
+    list_dir as list_dir_internal, read_raw_file, read_workspace_file, safe_join, text_from_buffer,
+};
 use crate::git;
 use crate::index;
 use crate::search;
@@ -7,7 +9,7 @@ use crate::state::{
     refresh_repos as refresh_repos_internal, AppState,
 };
 use crate::types::{
-    BootstrapResult, CallHierarchy, DefinitionRequest, DirEntry, FileContent, GitBlameLine,
+    BootstrapResult, CallHierarchy, DefinitionRequest, DirEntry, FileContent, FileList, GitBlameLine,
     GitBranch, GitCommitDetail, GitDiff, GitLogOptions, GitLogResult, GitStatus, GitTag,
     HoverResult, OpenDroppedResult, ReferenceResult, SearchOptions, SearchResult, SymbolInfo,
     SymbolLocation, TypeHierarchy, WorkspaceInfo,
@@ -15,7 +17,7 @@ use crate::types::{
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 fn current_root(state: &AppState) -> Result<PathBuf, String> {
     state
@@ -44,20 +46,23 @@ pub async fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> Result<Boo
     })
 }
 
-#[tauri::command]
-pub async fn open_workspace(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<WorkspaceInfo, String> {
-    open_workspace_internal(&app, &state, Path::new(&path))
+/// 打开工作区要跑 git status、等旧 watcher 线程退出，都是阻塞调用，不能占着异步运行时的工作线程。
+async fn open_blocking(app: AppHandle, path: PathBuf) -> Result<WorkspaceInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        open_workspace_internal(&app, &state, &path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub async fn choose_workspace(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<WorkspaceInfo>, String> {
+pub async fn open_workspace(app: AppHandle, path: String) -> Result<WorkspaceInfo, String> {
+    open_blocking(app, PathBuf::from(path)).await
+}
+
+#[tauri::command]
+pub async fn choose_workspace(app: AppHandle) -> Result<Option<WorkspaceInfo>, String> {
     let folder = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
             .set_title("打开文件夹")
@@ -66,20 +71,16 @@ pub async fn choose_workspace(
     .await
     .map_err(|error| error.to_string())?;
     match folder {
-        Some(path) => open_workspace_internal(&app, &state, &path).map(Some),
+        Some(path) => open_blocking(app, path).await.map(Some),
         None => Ok(None),
     }
 }
 
 #[tauri::command]
-pub async fn open_dropped(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<OpenDroppedResult, String> {
+pub async fn open_dropped(app: AppHandle, path: String) -> Result<OpenDroppedResult, String> {
     let dropped = PathBuf::from(&path);
     if dropped.is_dir() {
-        let workspace = open_workspace_internal(&app, &state, &dropped)?;
+        let workspace = open_blocking(app, dropped).await?;
         Ok(OpenDroppedResult {
             workspace,
             file: None,
@@ -89,7 +90,7 @@ pub async fn open_dropped(
             .parent()
             .ok_or_else(|| "无法定位文件所在文件夹".to_string())?
             .to_path_buf();
-        let workspace = open_workspace_internal(&app, &state, &parent)?;
+        let workspace = open_blocking(app, parent).await?;
         Ok(OpenDroppedResult {
             workspace,
             file: Some(path),
@@ -100,11 +101,13 @@ pub async fn open_dropped(
 }
 
 #[tauri::command]
-pub async fn refresh_repos(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<Option<WorkspaceInfo>, String> {
-    refresh_repos_internal(&app, &state)
+pub async fn refresh_repos(app: AppHandle) -> Result<Option<WorkspaceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        refresh_repos_internal(&app, &state)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -140,22 +143,23 @@ pub async fn reveal(state: State<'_, AppState>, path: String) -> Result<(), Stri
     Ok(())
 }
 
-#[tauri::command]
-pub async fn list_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let root = current_root(&state)?;
-    // 索引线程刚刚遍历过同一个工作区，直接复用结果，避免启动时重复走一遍目录树。
-    let cached = {
-        let index = state.index.lock().unwrap();
-        if index.files_ready && index.root.as_deref() == Some(root.as_path()) {
-            Some(index.all_files.clone())
-        } else {
-            None
-        }
-    };
-    if let Some(files) = cached {
-        return Ok(files);
+/// 索引线程遍历过同一个工作区时直接复用结果；watcher 事件会增量维护它。
+fn cached_files(state: &AppState, root: &Path) -> Option<Arc<Vec<String>>> {
+    let index = crate::state::lock(&state.index);
+    if index.files_ready && index.root.as_deref() == Some(root) {
+        Some(Arc::clone(&index.all_files))
+    } else {
+        None
     }
-    tauri::async_runtime::spawn_blocking(move || search::list_files(&root))
+}
+
+#[tauri::command]
+pub async fn list_files(state: State<'_, AppState>) -> Result<FileList, String> {
+    let root = current_root(&state)?;
+    if let Some(files) = cached_files(&state, &root) {
+        return Ok(FileList(files));
+    }
+    tauri::async_runtime::spawn_blocking(move || FileList(Arc::new(search::list_files(&root))))
         .await
         .map_err(|error| error.to_string())
 }
@@ -167,18 +171,10 @@ pub async fn search_files(
     options: SearchOptions,
 ) -> Result<SearchResult, String> {
     let root = current_root(&state)?;
-    // 与命令面板复用同一份文件清单；watcher 事件会增量维护它，无需每次搜索重走目录树。
-    let cached = {
-        let index = state.index.lock().unwrap();
-        if index.files_ready && index.root.as_deref() == Some(root.as_path()) {
-            Some(index.all_files.clone())
-        } else {
-            None
-        }
-    };
+    let cached = cached_files(&state, &root);
     let token = Arc::new(AtomicBool::new(false));
     {
-        let mut searches = state.searches.lock().unwrap();
+        let mut searches = crate::state::lock(&state.searches);
         if let Some(previous) = searches.insert(request_id, token.clone()) {
             previous.store(true, Ordering::Relaxed);
         }
@@ -189,13 +185,13 @@ pub async fn search_files(
     })
     .await
     .map_err(|error| error.to_string())?;
-    state.searches.lock().unwrap().remove(&request_id);
+    crate::state::lock(&state.searches).remove(&request_id);
     Ok(result)
 }
 
 #[tauri::command]
 pub async fn cancel_search(state: State<'_, AppState>, request_id: u64) -> Result<(), String> {
-    if let Some(token) = state.searches.lock().unwrap().remove(&request_id) {
+    if let Some(token) = crate::state::lock(&state.searches).remove(&request_id) {
         token.store(true, Ordering::Relaxed);
     }
     Ok(())
@@ -208,7 +204,7 @@ pub async fn definition(
 ) -> Result<Vec<SymbolLocation>, String> {
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = index.lock().unwrap();
+        let state = crate::state::lock(&index);
         index::definition(&state, &request)
     })
     .await
@@ -222,7 +218,7 @@ pub async fn hover(
 ) -> Result<Option<HoverResult>, String> {
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = index.lock().unwrap();
+        let state = crate::state::lock(&index);
         index::hover(&state, &request)
     })
     .await
@@ -236,7 +232,7 @@ pub async fn document_symbols(
 ) -> Result<Vec<SymbolInfo>, String> {
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = index.lock().unwrap();
+        let state = crate::state::lock(&index);
         index::document_symbols(&state, &file)
     })
     .await
@@ -251,7 +247,7 @@ pub async fn workspace_symbols(
 ) -> Result<Vec<SymbolInfo>, String> {
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = index.lock().unwrap();
+        let state = crate::state::lock(&index);
         index::workspace_symbols(&state, &query, limit.unwrap_or(100))
     })
     .await
@@ -266,7 +262,7 @@ pub async fn references(
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let plan = {
-            let guard = index.lock().unwrap();
+            let guard = crate::state::lock(&index);
             index::plan_references(&guard, &request)
         };
         let Some(plan) = plan else {
@@ -302,7 +298,7 @@ pub async fn type_hierarchy(
 ) -> Result<TypeHierarchy, String> {
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = index.lock().unwrap();
+        let guard = crate::state::lock(&index);
         index::type_hierarchy(&guard, &request)
     })
     .await
@@ -317,7 +313,7 @@ pub async fn call_hierarchy(
     let index = state.index.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let prepared = {
-            let guard = index.lock().unwrap();
+            let guard = crate::state::lock(&index);
             index::call_focus(&guard, &request).map(|focus| (guard.root.clone(), focus))
         };
         let Some((root, focus)) = prepared else {
@@ -331,7 +327,7 @@ pub async fn call_hierarchy(
             .as_ref()
             .map(|root| method_body(&focus.file, focus.line, focus.end_line, root))
             .unwrap_or_default();
-        let guard = index.lock().unwrap();
+        let guard = crate::state::lock(&index);
         index::answer_call(&guard, &request, &body)
     })
     .await
@@ -346,9 +342,14 @@ fn method_body(file: &str, start: u32, end: u32, root: &Path) -> String {
     if meta.len() > 1_000_000 {
         return String::new();
     }
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    // GBK 等非 UTF-8 源文件读不进 read_to_string，调用上下级就会整段丢失。
+    let Ok(raw) = read_raw_file(&path, 1_000_000) else {
         return String::new();
     };
+    if raw.binary {
+        return String::new();
+    }
+    let text = text_from_buffer(&raw.buffer);
     let start = start.max(1) as usize;
     let end = end.max(start as u32) as usize;
     text.lines()

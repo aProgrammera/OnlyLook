@@ -1,4 +1,4 @@
-use crate::files::{is_binary, text_from_buffer, HIDDEN_DIRS};
+use crate::files::{decode_text, is_binary, HIDDEN_DIRS};
 use crate::lang::language_for_path;
 use crate::types::{
     FileContent, GitBlameLine, GitBranch, GitChangedFile, GitCommit, GitCommitDetail, GitDiff,
@@ -12,6 +12,18 @@ use std::time::{Duration, Instant};
 
 const MAX_TEXT: usize = 3 * 1024 * 1024;
 const GIT_WAIT: Duration = Duration::from_secs(60);
+
+/// 前端传来的提交号、引用名会直接拼进 git 命令行。以 "-" 开头的值会被 git 当成选项，
+/// 空白和控制字符在引用名里本来就不合法，一并挡掉。
+pub fn check_rev(rev: &str) -> Result<(), String> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("非法的提交或引用".into());
+    }
+    Ok(())
+}
 
 fn git_timeout(limit: Duration) -> String {
     format!("Git 超过 {} 秒没有返回", limit.as_secs().max(1))
@@ -236,43 +248,35 @@ fn repo_name(rel: &str, root: &Path) -> String {
     }
 }
 
-/// 一次 `git status` 同时产出仓库信息和完整状态，避免前端打开工作区后再跑一遍。
+/// 打开工作区只需要仓库列表和当前分支。完整的 `git status`（含全部未跟踪文件）在大仓库里要跑上好几秒，
+/// 不能卡在打开文件夹这一步，所以这里只用两个很轻的命令，状态交给前端随后异步去取。
 pub fn get_repo_snapshot(workspace_root: &Path) -> (Vec<RepoInfo>, Vec<GitStatus>) {
-    let mut infos = Vec::new();
-    let mut statuses = Vec::new();
-    for root in discover_repo_roots(workspace_root) {
-        let rel = repo_relative(workspace_root, &root);
-        match get_status(&root) {
-            Ok(status) => {
-                infos.push(RepoInfo {
-                    root: root.to_string_lossy().to_string(),
-                    rel_path: rel.clone(),
-                    name: repo_name(&rel, &root),
-                    branch: status.branch.clone(),
-                    detached: status.detached,
-                    head: status.head.clone(),
-                    upstream: status.upstream.clone(),
-                    ahead: status.ahead,
-                    behind: status.behind,
-                    change_count: status.files.len(),
-                });
-                statuses.push(status);
-            }
-            Err(_) => infos.push(RepoInfo {
+    let infos = discover_repo_roots(workspace_root)
+        .into_iter()
+        .map(|root| {
+            let rel = repo_relative(workspace_root, &root);
+            let clean = |value: String| Some(value.trim().to_string()).filter(|value| !value.is_empty());
+            let branch = run_git(&root, &["symbolic-ref", "-q", "--short", "HEAD"])
+                .ok()
+                .and_then(clean);
+            let head = run_git(&root, &["rev-parse", "-q", "--verify", "HEAD"])
+                .ok()
+                .and_then(clean);
+            RepoInfo {
                 root: root.to_string_lossy().to_string(),
                 rel_path: rel.clone(),
                 name: repo_name(&rel, &root),
-                branch: None,
-                detached: false,
-                head: None,
+                detached: branch.is_none() && head.is_some(),
+                branch,
+                head,
                 upstream: None,
                 ahead: 0,
                 behind: 0,
                 change_count: 0,
-            }),
-        }
-    }
-    (infos, statuses)
+            }
+        })
+        .collect();
+    (infos, Vec::new())
 }
 
 pub fn get_status(root: &Path) -> Result<GitStatus, String> {
@@ -395,9 +399,11 @@ pub fn parse_status(output: &str, root: &Path) -> GitStatus {
             continue;
         }
         if record.starts_with("u ") {
-            let parts: Vec<&str> = record.split(' ').collect();
-            let path = parts.get(10..).map(|slice| slice.join(" ")).unwrap_or_default();
-            let xy = parts.get(1).copied().unwrap_or("UU");
+            // 路径前字段固定，不能按空格重组，否则文件名里的连续空格会被压成一个。
+            let mut parts = record.splitn(11, ' ');
+            let _ = parts.next();
+            let xy = parts.next().unwrap_or("UU");
+            let path = parts.nth(8).unwrap_or_default().to_string();
             conflicted.push(GitStatusFile {
                 path,
                 orig_path: None,
@@ -410,10 +416,14 @@ pub fn parse_status(output: &str, root: &Path) -> GitStatus {
         }
         if record.starts_with("1 ") || record.starts_with("2 ") {
             let is_rename = record.starts_with("2 ");
-            let parts: Vec<&str> = record.split(' ').collect();
-            let xy = parts.get(1).copied().unwrap_or("..");
-            let start = if is_rename { 9 } else { 8 };
-            let path = parts.get(start..).map(|slice| slice.join(" ")).unwrap_or_default();
+            let mut parts = record.splitn(if is_rename { 10 } else { 9 }, ' ');
+            let _ = parts.next();
+            let xy = parts.next().unwrap_or("..");
+            // 跳过 sub、三种 mode、两个 oid（重命名还有相似度），剩下的整段都是路径。
+            let path = parts
+                .nth(if is_rename { 7 } else { 6 })
+                .unwrap_or_default()
+                .to_string();
             let index_status = xy.chars().next().filter(|ch| *ch != '.').map(|ch| ch.to_string()).unwrap_or_default();
             let work_status = xy.chars().nth(1).filter(|ch| *ch != '.').map(|ch| ch.to_string()).unwrap_or_default();
             if !index_status.is_empty() {
@@ -554,6 +564,90 @@ pub fn parse_log(output: &str) -> Vec<GitCommit> {
     commits
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Hunk {
+    old_start: u32,
+    old_len: u32,
+    new_start: u32,
+    new_len: u32,
+}
+
+/// 解析 `git diff -U0` 的 hunk 头。省略的长度表示 1。
+fn parse_hunks(diff: &str) -> Vec<Hunk> {
+    let mut hunks = Vec::new();
+    for line in diff.lines() {
+        let Some(rest) = line.strip_prefix("@@ -") else {
+            continue;
+        };
+        let Some((old, rest)) = rest.split_once(" +") else {
+            continue;
+        };
+        let Some((new, _)) = rest.split_once(" @@") else {
+            continue;
+        };
+        let range = |value: &str| -> Option<(u32, u32)> {
+            let (start, len) = match value.split_once(',') {
+                Some((start, len)) => (start, len),
+                None => (value, "1"),
+            };
+            Some((start.parse().ok()?, len.parse().ok()?))
+        };
+        if let (Some((old_start, old_len)), Some((new_start, new_len))) = (range(old), range(new)) {
+            hunks.push(Hunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+            });
+        }
+    }
+    hunks
+}
+
+/// 工作区第 `line` 行对应 HEAD 里的哪一行。落在新增/修改的行里时，取这段改动在 HEAD 里的起点（`end` 为真则取终点）。
+fn working_line_to_head(hunks: &[Hunk], line: u32, end: bool) -> u32 {
+    let mut offset: i64 = 0;
+    for hunk in hunks {
+        if hunk.new_len > 0 && line >= hunk.new_start && line < hunk.new_start + hunk.new_len {
+            let old = if end && hunk.old_len > 0 {
+                hunk.old_start + hunk.old_len - 1
+            } else {
+                hunk.old_start
+            };
+            return old.max(1);
+        }
+        // 纯删除的 hunk 不占工作区的行，new_start 是被删位置前面那一行。
+        let before = if hunk.new_len > 0 {
+            hunk.new_start + hunk.new_len <= line
+        } else {
+            hunk.new_start < line
+        };
+        if !before {
+            break;
+        }
+        offset += i64::from(hunk.new_len) - i64::from(hunk.old_len);
+    }
+    (i64::from(line) - offset).max(1) as u32
+}
+
+/// `git log -L` 的行号按 HEAD 里的文件解释，而编辑器和 blame 给的是工作区的行号。
+/// 文件有未提交改动时两者对不上：越界会整体失败，没越界则查到不相关的行。
+fn head_line_range(root: &Path, file: &str, start: u32, end: u32) -> (u32, u32) {
+    let Ok(diff) = run_git(
+        root,
+        &["diff", "HEAD", "-U0", "--no-color", "--no-ext-diff", "--", file],
+    ) else {
+        return (start, end);
+    };
+    let hunks = parse_hunks(&diff);
+    if hunks.is_empty() {
+        return (start, end);
+    }
+    let head_start = working_line_to_head(&hunks, start, false);
+    let head_end = working_line_to_head(&hunks, end, true).max(head_start);
+    (head_start, head_end)
+}
+
 pub fn get_log(options: &GitLogOptions) -> Result<GitLogResult, String> {
     let root = Path::new(&options.repo_root);
     let limit = options.limit.clamp(1, 2000);
@@ -576,6 +670,7 @@ pub fn get_log(options: &GitLogOptions) -> Result<GitLogResult, String> {
         // 只回溯这一段：-L 自带 blame 追踪，且不能与 --follow 同用。
         let start = line.max(1);
         let end = options.end_line.unwrap_or(start).max(start);
+        let (start, end) = head_line_range(root, file, start, end);
         args.push("-s".into());
         args.push(format!("-L{start},{end}:{file}"));
     } else if let Some(file) = &options.file {
@@ -585,7 +680,10 @@ pub fn get_log(options: &GitLogOptions) -> Result<GitLogResult, String> {
     } else if options.all {
         args.push("--all".into());
     } else if let Some(scope) = &options.scope {
+        check_rev(scope)?;
         args.push(scope.clone());
+        // 分支名和仓库里的目录同名（docs、src、test……）时，没有 -- 会报 ambiguous argument。
+        args.push("--".into());
     }
     let arg_refs: Vec<&str> = args.iter().map(|value| value.as_str()).collect();
     let output = match run_git(root, &arg_refs) {
@@ -632,27 +730,45 @@ fn parse_name_status(output: &str) -> Vec<(String, String, Option<String>)> {
     entries
 }
 
-fn parse_numstat(output: &str) -> Vec<(u32, u32, bool)> {
-    let mut entries = Vec::new();
-    for line in output.lines() {
-        if line.trim().is_empty() {
+type Numstat = std::collections::HashMap<String, (u32, u32, bool)>;
+
+/// `--numstat -z` 的输出，按（重命名后的）路径索引。
+/// 不能再按行序和 name-status 一一对应：重命名检测一旦在两条命令里不一致（比如用户配了
+/// diff.renames=false），后面所有文件的增删行数都会错位。
+fn parse_numstat_z(output: &str) -> Numstat {
+    let mut stats = Numstat::new();
+    let mut tokens = output.split('\0');
+    while let Some(token) = tokens.next() {
+        if token.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 3 {
+        let mut fields = token.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
             continue;
-        }
-        let binary = parts[0] == "-" || parts[1] == "-";
-        entries.push((
-            if binary { 0 } else { parts[0].parse().unwrap_or(0) },
-            if binary { 0 } else { parts[1].parse().unwrap_or(0) },
+        };
+        let binary = added == "-" || deleted == "-";
+        let stat = (
+            if binary { 0 } else { added.parse().unwrap_or(0) },
+            if binary { 0 } else { deleted.parse().unwrap_or(0) },
             binary,
-        ));
+        );
+        // 重命名和复制：路径字段为空，后面紧跟旧路径、新路径两个 NUL 分隔的字段。
+        let path = if path.is_empty() {
+            let _old = tokens.next();
+            tokens.next().unwrap_or("")
+        } else {
+            path
+        };
+        if !path.is_empty() {
+            stats.insert(path.to_string(), stat);
+        }
     }
-    entries
+    stats
 }
 
 pub fn get_commit(root: &Path, hash: &str) -> Result<GitCommitDetail, String> {
+    check_rev(hash)?;
     let output = run_git(
         root,
         &[
@@ -697,20 +813,28 @@ pub fn get_commit(root: &Path, hash: &str) -> Result<GitCommitDetail, String> {
     };
     let entries = parse_name_status(&name_status);
     let numstat = if let Some(parent) = &parent {
-        run_git(root, &["diff", "--numstat", parent, hash]).unwrap_or_default()
+        run_git(root, &["diff", "--numstat", "-z", "-M", parent, hash]).unwrap_or_default()
     } else {
         run_git(
             root,
-            &["diff-tree", "--root", "--no-commit-id", "-r", "--numstat", hash],
+            &[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "-r",
+                "-M",
+                "--numstat",
+                "-z",
+                hash,
+            ],
         )
         .unwrap_or_default()
     };
-    let stats = parse_numstat(&numstat);
+    let stats = parse_numstat_z(&numstat);
     let files: Vec<GitChangedFile> = entries
         .into_iter()
-        .enumerate()
-        .map(|(index, (status, path, orig_path))| {
-            let stat = stats.get(index);
+        .map(|(status, path, orig_path)| {
+            let stat = stats.get(&path);
             GitChangedFile {
                 path,
                 orig_path,
@@ -753,6 +877,7 @@ pub fn get_commit(root: &Path, hash: &str) -> Result<GitCommitDetail, String> {
 
 struct ShownFile {
     content: String,
+    encoding: &'static str,
     binary: bool,
     truncated: bool,
     size: u64,
@@ -761,9 +886,31 @@ struct ShownFile {
 fn empty_shown() -> ShownFile {
     ShownFile {
         content: String::new(),
+        encoding: "UTF-8",
         binary: false,
         truncated: false,
         size: 0,
+    }
+}
+
+fn shown_from_buffer(buffer: &[u8], truncated: bool, size: u64) -> ShownFile {
+    let binary = is_binary(&buffer[..buffer.len().min(8000)]);
+    if binary {
+        return ShownFile {
+            content: String::new(),
+            encoding: "UTF-8",
+            binary,
+            truncated,
+            size,
+        };
+    }
+    let decoded = decode_text(buffer);
+    ShownFile {
+        content: decoded.text.into_owned(),
+        encoding: decoded.encoding,
+        binary,
+        truncated,
+        size,
     }
 }
 
@@ -775,7 +922,6 @@ fn show_file(root: &Path, reference: &str, path: &str) -> Result<ShownFile, Stri
     };
     let buffer = run_git_capped(root, &["show", &spec], MAX_TEXT)?;
     let truncated = buffer.len() > MAX_TEXT;
-    let binary = is_binary(&buffer[..buffer.len().min(8000)]);
     let slice = &buffer[..buffer.len().min(MAX_TEXT)];
     let size = if truncated {
         run_git(root, &["cat-file", "-s", &spec])
@@ -785,16 +931,7 @@ fn show_file(root: &Path, reference: &str, path: &str) -> Result<ShownFile, Stri
     } else {
         buffer.len() as u64
     };
-    Ok(ShownFile {
-        content: if binary {
-            String::new()
-        } else {
-            text_from_buffer(slice)
-        },
-        binary,
-        truncated,
-        size,
-    })
+    Ok(shown_from_buffer(slice, truncated, size))
 }
 
 fn read_working(root: &Path, path: &str) -> ShownFile {
@@ -805,34 +942,20 @@ fn read_working(root: &Path, path: &str) -> ShownFile {
     let read = fs::File::open(&absolute)
         .and_then(|file| file.take(MAX_TEXT as u64 + 1).read_to_end(&mut buffer));
     if read.is_err() {
-        return ShownFile {
-            content: String::new(),
-            binary: false,
-            truncated: false,
-            size: 0,
-        };
+        return empty_shown();
     }
     let truncated = buffer.len() > MAX_TEXT;
     buffer.truncate(MAX_TEXT);
-    let binary = is_binary(&buffer[..buffer.len().min(8000)]);
-    ShownFile {
-        content: if binary {
-            String::new()
-        } else {
-            text_from_buffer(&buffer)
-        },
-        binary,
-        truncated,
-        size,
-    }
+    shown_from_buffer(&buffer, truncated, size)
 }
 
-fn numstat_for(root: &Path, args: &[&str]) -> (u32, u32) {
-    let mut full = vec!["diff", "--numstat"];
+/// 重命名后的文件要把旧路径一起放进 pathspec，否则 git 配不出重命名，会把整个文件算成新增。
+fn numstat_for(root: &Path, args: &[&str], path: &str) -> (u32, u32) {
+    let mut full = vec!["diff", "--numstat", "-z", "-M"];
     full.extend_from_slice(args);
     run_git(root, &full)
         .ok()
-        .and_then(|output| parse_numstat(&output).first().copied())
+        .and_then(|output| parse_numstat_z(&output).get(path).copied())
         .map(|(additions, deletions, _)| (additions, deletions))
         .unwrap_or((0, 0))
 }
@@ -854,9 +977,9 @@ pub fn get_working_diff(
     };
     let binary = old_file.binary || new_file.binary;
     let (mut additions, mut deletions) = if staged {
-        numstat_for(root, &["--cached", "--", path])
+        numstat_for(root, &["--cached", "--", old_path, path], path)
     } else {
-        numstat_for(root, &["--", path])
+        numstat_for(root, &["--", path], path)
     };
     if !staged && status == Some("U") && !binary {
         additions = new_file.content.lines().count() as u32;
@@ -887,6 +1010,7 @@ pub fn get_commit_diff(
     orig_path: Option<&str>,
     status: Option<&str>,
 ) -> Result<GitDiff, String> {
+    check_rev(hash)?;
     let parent_output = run_git(root, &["show", "-s", "--format=%P", hash])?;
     let parent = parent_output.split_whitespace().next().map(|value| value.to_string());
     let old_path = orig_path.unwrap_or(path);
@@ -896,16 +1020,30 @@ pub fn get_commit_diff(
         .unwrap_or_else(empty_shown);
     let new_file = show_file(root, hash, path).unwrap_or_else(|_| empty_shown());
     let binary = old_file.binary || new_file.binary;
+    let mut specs = vec!["--", old_path];
+    if old_path != path {
+        specs.push(path);
+    }
     let numstat = if let Some(parent) = &parent {
-        run_git(root, &["diff", "--numstat", parent, hash, "--", path])
+        let mut args = vec!["diff", "--numstat", "-z", "-M", parent.as_str(), hash];
+        args.extend_from_slice(&specs);
+        run_git(root, &args)
     } else {
-        run_git(
-            root,
-            &["diff-tree", "--root", "--no-commit-id", "-r", "--numstat", hash, "--", path],
-        )
+        let mut args = vec![
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+            "-M",
+            "--numstat",
+            "-z",
+            hash,
+        ];
+        args.extend_from_slice(&specs);
+        run_git(root, &args)
     }
     .unwrap_or_default();
-    let stat = parse_numstat(&numstat).first().copied();
+    let stat = parse_numstat_z(&numstat).get(path).copied();
     Ok(GitDiff {
         path: path.to_string(),
         orig_path: orig_path.map(|value| value.to_string()),
@@ -996,7 +1134,25 @@ pub fn get_tags(root: &Path) -> Result<Vec<GitTag>, String> {
 }
 
 pub fn get_blame(root: &Path, path: &str) -> Result<Vec<GitBlameLine>, String> {
-    let output = run_git(root, &["blame", "--line-porcelain", "-w", "--", path])?;
+    // 格式化、批量重命名之类的提交会让 blame 全部指向它；项目声明了忽略清单就跟着用。
+    let ignore_file = root.join(".git-blame-ignore-revs").is_file();
+    let output = if ignore_file {
+        run_git(
+            root,
+            &[
+                "blame",
+                "--line-porcelain",
+                "-w",
+                "--ignore-revs-file=.git-blame-ignore-revs",
+                "--",
+                path,
+            ],
+        )
+        // 清单里有无效的提交号时 git 会整体失败，退回不带清单的结果。
+        .or_else(|_| run_git(root, &["blame", "--line-porcelain", "-w", "--", path]))?
+    } else {
+        run_git(root, &["blame", "--line-porcelain", "-w", "--", path])?
+    };
     let mut result = parse_blame(&output);
     result.sort_by_key(|line| line.line);
     Ok(result)
@@ -1005,7 +1161,7 @@ pub fn get_blame(root: &Path, path: &str) -> Result<Vec<GitBlameLine>, String> {
 fn parse_blame(output: &str) -> Vec<GitBlameLine> {
     let lines: Vec<&str> = output.lines().collect();
     let mut result = Vec::new();
-    let header = regex::Regex::new(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$").unwrap();
+    let header = regex::Regex::new(r"^([0-9a-f]{40,64}) \d+ (\d+)(?: \d+)?$").unwrap();
     let mut i = 0usize;
     while i < lines.len() {
         let Some(caps) = header.captures(lines[i]) else {
@@ -1062,10 +1218,12 @@ fn parse_blame(output: &str) -> Vec<GitBlameLine> {
 }
 
 pub fn get_file_at_rev(root: &Path, revision: &str, path: &str) -> Result<FileContent, String> {
+    check_rev(revision)?;
     let file = show_file(root, revision, path)?;
     Ok(FileContent {
         path: path.to_string(),
         content: file.content,
+        encoding: file.encoding.to_string(),
         size: file.size,
         mtime_ms: 0.0,
         language: language_for_path(path),
@@ -1101,8 +1259,17 @@ mod tests {
     }
 
     #[test]
+    fn keeps_paths_with_repeated_spaces() {
+        let output = "1 .M N... 100644 100644 100644 a b cst/my  file.java\0\
+u UU N... 100644 100644 100644 100644 a b c conflict  file.java\0";
+        let status = parse_status(output, Path::new("/tmp/repo"));
+        assert_eq!(status.unstaged[0].path, "cst/my  file.java");
+        assert_eq!(status.conflicted[0].path, "conflict  file.java");
+    }
+
+    #[test]
     fn parses_log_records_and_refs() {
-        let output = "abc\0abc1234\0def\0Ada\0ada@example.com\02026-11-17T10:00:00+08:00\0fix: parser\0HEAD -> main, origin/main, tag: v1\0\x1e\n";
+        let output = "abc\0abc1234\0def\0Ada\0ada@example.com\x002026-11-17T10:00:00+08:00\0fix: parser\0HEAD -> main, origin/main, tag: v1\0\x1e\n";
         let commits = parse_log(output);
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].hash, "abc");
@@ -1118,9 +1285,167 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].1, "src/A.java");
         assert_eq!(entries[1].2.as_deref(), Some("old/B.java"));
-        let stats = parse_numstat("7\t3\tsrc/A.java\n-\t-\tassets/logo.png\n");
-        assert_eq!(stats[0], (7, 3, false));
-        assert!(stats[1].2);
+        let stats = parse_numstat_z("7\t3\tsrc/A.java\0-\t-\tassets/logo.png\0");
+        assert_eq!(stats["src/A.java"], (7, 3, false));
+        assert!(stats["assets/logo.png"].2);
+    }
+
+    #[test]
+    fn numstat_pairs_renames_by_path_not_by_position() {
+        let output = "1\t2\ta.txt\0\
+4\t0\t\0old/b.txt\0new/b.txt\0\
+9\t9\tz.txt\0";
+        let stats = parse_numstat_z(output);
+        assert_eq!(stats.len(), 3);
+        assert_eq!(stats["new/b.txt"], (4, 0, false));
+        assert_eq!(stats["z.txt"], (9, 9, false));
+        assert!(!stats.contains_key("old/b.txt"));
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    /// 建一个临时仓库并提交一次。机器上没有 git 或没配提交身份时返回 None，用例跳过。
+    fn fixture_repo(name: &str, files: &[(&str, &str)]) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("glance-git-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).ok()?;
+        if !git_in(&dir, &["init", "-q", "-b", "main"]) {
+            return None;
+        }
+        write_files(&dir, files);
+        if !git_in(&dir, &["add", "-A"]) || !git_in(&dir, &["commit", "-q", "-m", "first"]) {
+            let _ = fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(dir)
+    }
+
+    fn write_files(dir: &Path, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+    }
+
+    fn log_options(dir: &Path) -> GitLogOptions {
+        GitLogOptions {
+            repo_root: dir.to_string_lossy().to_string(),
+            scope: None,
+            all: false,
+            skip: 0,
+            limit: 50,
+            search: String::new(),
+            file: None,
+            line: None,
+            end_line: None,
+        }
+    }
+
+    #[test]
+    fn maps_working_tree_lines_back_to_head() {
+        // 顶部新增 2 行：旧文件第 1 行现在是第 3 行。
+        let hunks = parse_hunks("@@ -0,0 +1,2 @@\n+a\n+b\n");
+        assert_eq!(working_line_to_head(&hunks, 3, false), 1);
+        assert_eq!(working_line_to_head(&hunks, 5, true), 3);
+        // 中间改了一行（-2 +2）：改动之后的行号不变，改动本身指回旧的那一行。
+        let hunks = parse_hunks("@@ -2 +2 @@\n-x\n+y\n");
+        assert_eq!(working_line_to_head(&hunks, 1, false), 1);
+        assert_eq!(working_line_to_head(&hunks, 2, false), 2);
+        assert_eq!(working_line_to_head(&hunks, 3, false), 3);
+        // 删除 2、3 两行：第 4 行变成第 2 行，所以工作区第 2 行对应旧的第 4 行。
+        let hunks = parse_hunks("@@ -2,2 +1,0 @@\n-b\n-c\n");
+        assert_eq!(working_line_to_head(&hunks, 1, false), 1);
+        assert_eq!(working_line_to_head(&hunks, 2, false), 4);
+        // 多个 hunk 的偏移要累加。
+        let hunks = parse_hunks("@@ -1,0 +2 @@\n+n\n@@ -5 +5,3 @@\n-o\n+p\n+q\n+r\n");
+        // 先在第 2 行插入 1 行，再把第 5 行换成 3 行：共多出 3 行。
+        assert_eq!(working_line_to_head(&hunks, 10, false), 7);
+    }
+
+    #[test]
+    fn line_history_survives_uncommitted_edits_above() {
+        let Some(dir) = fixture_repo("lineedit", &[("f.txt", "one\ntwo\nthree\n")]) else {
+            return;
+        };
+        // 顶部加两行未提交的内容，原来的 "three" 现在是第 5 行，HEAD 里只有 3 行。
+        write_files(&dir, &[("f.txt", "new1\nnew2\none\ntwo\nthree\n")]);
+        let result = get_log(&GitLogOptions {
+            file: Some("f.txt".into()),
+            line: Some(5),
+            end_line: Some(5),
+            ..log_options(&dir)
+        });
+        fs::remove_dir_all(&dir).ok();
+        let commits = result.unwrap().commits;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].subject, "first");
+    }
+
+    #[test]
+    fn scope_named_like_a_directory_is_not_ambiguous() {
+        let Some(dir) = fixture_repo("ambiguous", &[("docs/readme.md", "hi\n")]) else {
+            return;
+        };
+        assert!(git_in(&dir, &["branch", "docs"]));
+        let result = get_log(&GitLogOptions {
+            scope: Some("docs".into()),
+            ..log_options(&dir)
+        });
+        let rejected = get_log(&GitLogOptions {
+            scope: Some("--output=/tmp/glance-should-not-exist".into()),
+            ..log_options(&dir)
+        });
+        fs::remove_dir_all(&dir).ok();
+        assert_eq!(result.unwrap().commits.len(), 1);
+        assert!(rejected.is_err());
+        assert!(!Path::new("/tmp/glance-should-not-exist").exists());
+    }
+
+    #[test]
+    fn commit_stats_follow_renames_even_when_diff_renames_is_off() {
+        let content = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
+        let Some(dir) = fixture_repo("rename", &[("a.txt", content)]) else {
+            return;
+        };
+        assert!(git_in(&dir, &["config", "diff.renames", "false"]));
+        assert!(git_in(&dir, &["mv", "a.txt", "b.txt"]));
+        write_files(&dir, &[("b.txt", &format!("{content}11\n12\n")), ("c.txt", "only\n")]);
+        assert!(git_in(&dir, &["add", "-A"]));
+        if !git_in(&dir, &["commit", "-q", "-m", "second"]) {
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let log = get_log(&log_options(&dir)).unwrap();
+        let detail = get_commit(&dir, &log.commits[0].hash);
+        fs::remove_dir_all(&dir).ok();
+        let detail = detail.unwrap();
+        let renamed = detail.files.iter().find(|file| file.path == "b.txt").unwrap();
+        assert_eq!(renamed.status, "R");
+        assert_eq!((renamed.additions, renamed.deletions), (2, 0));
+        let added = detail.files.iter().find(|file| file.path == "c.txt").unwrap();
+        assert_eq!((added.additions, added.deletions), (1, 0));
+        assert_eq!((detail.insertions, detail.deletions), (3, 0));
+    }
+
+    #[test]
+    fn rejects_revisions_that_look_like_options() {
+        assert!(check_rev("--output=/tmp/x").is_err());
+        assert!(check_rev("-p").is_err());
+        assert!(check_rev("").is_err());
+        assert!(check_rev("a b").is_err());
+        assert!(check_rev("feature/login").is_ok());
+        assert!(check_rev("0123abcd").is_ok());
+        assert!(check_rev("origin/main~2").is_ok());
     }
 
     #[test]

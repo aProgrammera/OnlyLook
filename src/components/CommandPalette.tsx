@@ -18,7 +18,7 @@ import { api } from '@/lib/api'
 import { availableCommands } from '@/lib/commands'
 import { formatShortcut } from '@/lib/platform'
 import { executeCommand } from '@/lib/executeCommand'
-import { rankFuzzy } from '@shared/fuzzy'
+import { rankFuzzy, rankPaths } from '@shared/fuzzy'
 import { FileIcon } from './FileIcon'
 import { Spinner } from './Spinner'
 import { useEditorStore } from '@/store/editor'
@@ -131,7 +131,7 @@ export function CommandPalette() {
   }, [open, mode, fileListLoaded, loadFiles])
 
   useEffect(() => {
-    if (!open || mode !== 'symbols' || !tab) {
+    if (!open || mode !== 'symbols' || !tab || tab.revision) {
       setDocSymbols([])
       return
     }
@@ -147,7 +147,7 @@ export function CommandPalette() {
     return () => {
       canceled = true
     }
-  }, [open, mode, tab?.path])
+  }, [open, mode, tab?.path, tab?.revision])
 
   useEffect(() => {
     if (!open || mode !== 'workspace' || !term.trim()) {
@@ -197,7 +197,7 @@ export function CommandPalette() {
     if (!term.trim()) {
       return source.map((path) => ({ item: path, positions: [] as number[] }))
     }
-    return rankFuzzy(term, source, (path) => path, 40).map(({ item, positions }) => ({
+    return rankPaths(term, source, (path) => path, 40).map(({ item, positions }) => ({
       item,
       positions
     }))
@@ -209,7 +209,7 @@ export function CommandPalette() {
       const rest = fileList.filter((path) => !recent.includes(path))
       return [...recent, ...rest].slice(0, 200).map((path) => ({ item: path, positions: [] as number[] }))
     }
-    return rankFuzzy(term, fileList, (path) => path, 200).map(({ item, positions }) => ({
+    return rankPaths(term, fileList, (path) => path, 200).map(({ item, positions }) => ({
       item,
       positions
     }))
@@ -417,7 +417,7 @@ export function CommandPalette() {
               ))
             ) : (
               <div className="palette-empty">
-                {tab ? '没有匹配的符号' : '请先打开一个文件'}
+                {tab ? (tab.revision ? '历史版本没有符号' : '没有匹配的符号') : '请先打开一个文件'}
               </div>
             )
           ) : null}

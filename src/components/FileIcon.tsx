@@ -1,7 +1,6 @@
 import {
   Braces,
   Component,
-  Database,
   File,
   FileCode2,
   FileCog,
@@ -76,7 +75,7 @@ const ICONS: Record<string, typeof FileCode2> = {
   '.c': FileCode2,
   '.cpp': FileCode2,
   '.cs': FileCode2,
-  '.sql': Database,
+  '.sql': FileCode2,
   '.xml': Braces,
   '.json': FileJson2,
   '.yml': FileCog,

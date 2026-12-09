@@ -1,5 +1,6 @@
 use crate::lang::language_for_path;
 use crate::types::{DirEntry, FileContent};
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,10 @@ pub fn mtime_ms(metadata: &fs::Metadata) -> f64 {
 }
 
 pub fn is_binary(buffer: &[u8]) -> bool {
+    // 带 BOM 的 UTF-16 文本里到处是 0 字节，但它是文本。
+    if buffer.starts_with(&[0xFF, 0xFE]) || buffer.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
     buffer.iter().take(8000).any(|byte| *byte == 0)
 }
 
@@ -84,14 +89,83 @@ pub fn read_raw_file(path: &Path, limit: usize) -> std::io::Result<RawFile> {
     })
 }
 
+pub struct Decoded<'a> {
+    pub text: Cow<'a, str>,
+    pub encoding: &'static str,
+}
+
+/// 绝大多数源码是 UTF-8，走零拷贝的快路径。老项目里常见 GBK 的 .java/.properties/.sql，
+/// 按 UTF-8 硬解会满屏乱码，所以 UTF-8 解不通时再尝试 UTF-16（带 BOM）、GBK、Windows-1252。
+pub fn decode_text(buffer: &[u8]) -> Decoded<'_> {
+    if let Some(rest) = buffer.strip_prefix(&[0xFF, 0xFE]) {
+        let (text, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(rest);
+        return Decoded { text, encoding: "UTF-16 LE" };
+    }
+    if let Some(rest) = buffer.strip_prefix(&[0xFE, 0xFF]) {
+        let (text, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(rest);
+        return Decoded { text, encoding: "UTF-16 BE" };
+    }
+    let (body, label) = match buffer.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => (rest, "UTF-8 BOM"),
+        None => (buffer, "UTF-8"),
+    };
+    match std::str::from_utf8(body) {
+        Ok(text) => {
+            return Decoded {
+                text: Cow::Borrowed(text),
+                encoding: label,
+            }
+        }
+        // 读取被截断时，末尾的多字节字符可能只剩半个，不代表整个文件不是 UTF-8。
+        Err(error) if error.error_len().is_none() => {
+            if let Ok(text) = std::str::from_utf8(&body[..error.valid_up_to()]) {
+                return Decoded {
+                    text: Cow::Borrowed(text),
+                    encoding: label,
+                };
+            }
+        }
+        Err(_) => {}
+    }
+    if mostly_utf8(body) {
+        return Decoded {
+            text: String::from_utf8_lossy(body),
+            encoding: label,
+        };
+    }
+    if let Some(text) = encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(body) {
+        return Decoded {
+            text,
+            encoding: "GBK",
+        };
+    }
+    let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(body);
+    Decoded {
+        text,
+        encoding: "Windows-1252",
+    }
+}
+
+/// 只有零星几个坏字节的 UTF-8 文件仍按 UTF-8 显示；非 ASCII 字节大半都不合法才当作别的编码。
+fn mostly_utf8(bytes: &[u8]) -> bool {
+    let mut valid_high = 0usize;
+    let mut invalid = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        valid_high += chunk.valid().bytes().filter(|byte| *byte >= 0x80).count();
+        invalid += chunk.invalid().len();
+    }
+    valid_high > invalid
+}
+
 pub fn text_from_buffer(buffer: &[u8]) -> String {
-    String::from_utf8_lossy(buffer)
-        .trim_start_matches('\u{feff}')
-        .to_string()
+    decode_text(buffer).text.into_owned()
 }
 
 pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>, String> {
     let dir = safe_join(root, rel)?;
+    // safe_join 返回的是规范化后的路径，相对路径也要按规范化后的根来算：
+    // 工作区经符号链接打开时（macOS 的 /tmp 就是），entry.path() 和原始 root 前缀对不上。
+    let canonical_root = fs::canonicalize(root).map_err(|error| error.to_string())?;
     let entries = fs::read_dir(&dir).map_err(|error| error.to_string())?;
     let mut result = Vec::new();
     for entry in entries.flatten() {
@@ -107,7 +181,7 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>, String> {
         };
         result.push(DirEntry {
             name,
-            path: relative_path(root, &absolute),
+            path: relative_path(&canonical_root, &absolute),
             is_dir: metadata.is_dir(),
             size: metadata.len(),
             mtime_ms: mtime_ms(&metadata),
@@ -137,13 +211,16 @@ pub fn read_workspace_file(root: &Path, rel: &str) -> Result<FileContent, String
         return Err("不是一个文件".into());
     }
     let raw = read_raw_file(&absolute, TRUNCATE_AT).map_err(|error| error.to_string())?;
+    let (content, encoding) = if raw.binary {
+        (String::new(), "UTF-8")
+    } else {
+        let decoded = decode_text(&raw.buffer);
+        (decoded.text.into_owned(), decoded.encoding)
+    };
     Ok(FileContent {
         path: rel.to_string(),
-        content: if raw.binary {
-            String::new()
-        } else {
-            text_from_buffer(&raw.buffer)
-        },
+        content,
+        encoding: encoding.to_string(),
         size: raw.size,
         mtime_ms: mtime_ms(&metadata),
         language: language_for_path(rel),
@@ -161,6 +238,28 @@ pub fn is_dir(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_through_a_symlinked_root_keeps_relative_paths() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("glance-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join("src/a.rs"), "fn a() {}").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let top = list_dir(&link, "").unwrap();
+        let nested = list_dir(&link, "src").unwrap();
+        std::fs::remove_dir_all(&base).ok();
+
+        assert_eq!(top[0].name, "src");
+        assert_eq!(top[0].path, "src");
+        assert_eq!(nested[0].name, "a.rs");
+        assert_eq!(nested[0].path, "src/a.rs");
+    }
 
     #[test]
     fn list_dir_keeps_source_dirs_visible() {
@@ -180,6 +279,71 @@ mod tests {
         assert!(!names.contains(&"dist"));
         assert!(!names.contains(&"node_modules"));
         assert!(entries.iter().all(|entry| entry.path == entry.name));
+    }
+
+    #[test]
+    fn utf8_takes_the_fast_path() {
+        let decoded = decode_text("fn main() { /* 中文 */ }".as_bytes());
+        assert_eq!(decoded.encoding, "UTF-8");
+        assert!(matches!(decoded.text, Cow::Borrowed(_)));
+        assert_eq!(decoded.text, "fn main() { /* 中文 */ }");
+    }
+
+    #[test]
+    fn utf8_bom_is_stripped_and_reported() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("// 注释".as_bytes());
+        let decoded = decode_text(&bytes);
+        assert_eq!(decoded.encoding, "UTF-8 BOM");
+        assert_eq!(decoded.text, "// 注释");
+    }
+
+    #[test]
+    fn gbk_source_is_decoded_instead_of_garbled() {
+        let source = "// 用户登录校验\nString name = \"张三\";\n";
+        let (bytes, _, _) = encoding_rs::GBK.encode(source);
+        assert!(std::str::from_utf8(&bytes).is_err());
+        let decoded = decode_text(&bytes);
+        assert_eq!(decoded.encoding, "GBK");
+        assert_eq!(decoded.text, source);
+    }
+
+    #[test]
+    fn utf16_with_bom_is_text_not_binary() {
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "hello 世界".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert!(!is_binary(&bytes));
+        let decoded = decode_text(&bytes);
+        assert_eq!(decoded.encoding, "UTF-16 LE");
+        assert_eq!(decoded.text, "hello 世界");
+    }
+
+    #[test]
+    fn truncated_utf8_keeps_the_valid_prefix() {
+        let full = "你好世界".as_bytes();
+        let decoded = decode_text(&full[..full.len() - 1]);
+        assert_eq!(decoded.encoding, "UTF-8");
+        assert_eq!(decoded.text, "你好世");
+    }
+
+    #[test]
+    fn a_stray_bad_byte_does_not_turn_utf8_into_gbk() {
+        let mut bytes = "// 这是一个很长的中文注释，用来说明下面的函数\n".as_bytes().to_vec();
+        bytes.push(0xFF);
+        bytes.extend_from_slice(b"\nfn main() {}\n");
+        let decoded = decode_text(&bytes);
+        assert_eq!(decoded.encoding, "UTF-8");
+        assert!(decoded.text.contains("这是一个很长的中文注释"));
+    }
+
+    #[test]
+    fn latin1_text_falls_back_to_windows_1252() {
+        // 0xE9 后面跟 0x20 在 GBK 里不是合法字符，说明不是 GBK。
+        let decoded = decode_text(b"caf\xE9 au lait");
+        assert_eq!(decoded.encoding, "Windows-1252");
+        assert_eq!(decoded.text, "café au lait");
     }
 }
 

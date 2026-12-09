@@ -1,35 +1,4 @@
-export type AppMode = 'code' | 'git' | 'db'
-export type DbKind = 'mysql' | 'oracle'
-
-export interface DbConnection {
-  id: string
-  name: string
-  kind: DbKind
-  host: string
-  port: number
-  user: string
-  database: string
-}
-
-export interface DbTable {
-  name: string
-  kind: 'table' | 'view'
-}
-
-export interface DbColumn {
-  name: string
-  dataType: string
-  nullable: boolean
-}
-
-export interface DbQueryResult {
-  columns: string[]
-  rows: unknown[][]
-  elapsedMs: number
-  truncated: boolean
-  /** 结果有稳定顺序时翻页不会串行。没有时界面标明。 */
-  ordered: boolean
-}
+export type AppMode = 'code' | 'git'
 
 export type GitTab = 'history' | 'changes'
 
@@ -81,6 +50,8 @@ export interface FileContent {
   language: string
   isBinary: boolean
   truncated: boolean
+  /** 解码时识别出的编码名，如 "UTF-8"、"GBK"、"UTF-16 LE"。 */
+  encoding: string
   revision?: string
   revisionLabel?: string
 }
@@ -177,12 +148,6 @@ export interface CallHierarchy {
   name: string
   callers: SymbolLocation[]
   callees: SymbolLocation[]
-}
-
-export interface DbForeignKey {
-  column: string
-  refTable: string
-  refColumn: string
 }
 
 export interface DefinitionRequest {

@@ -1,5 +1,4 @@
 mod commands;
-mod db;
 mod files;
 mod git;
 mod process;
@@ -57,19 +56,6 @@ pub fn run() {
             commands::git_tags,
             commands::git_blame,
             commands::git_file_at_rev,
-            db::db_list_connections,
-            db::db_save_connection,
-            db::db_delete_connection,
-            db::db_test_connection,
-            db::db_connect,
-            db::db_disconnect,
-            db::db_cancel,
-            db::db_list_tables,
-            db::db_columns,
-            db::db_query,
-            db::db_table_rows,
-            db::db_foreign_keys,
-            db::db_follow,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OnlyLook");

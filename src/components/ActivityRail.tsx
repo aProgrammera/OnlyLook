@@ -1,4 +1,4 @@
-import { Database, FolderTree, GitBranch, Keyboard } from 'lucide-react'
+import { FolderTree, GitBranch, Keyboard } from 'lucide-react'
 import { useUiStore } from '@/store/ui'
 import { useGitStore } from '@/store/git'
 import { activeFile } from '@/lib/actions'
@@ -39,14 +39,6 @@ export function ActivityRail() {
           }}
         >
           <GitBranch size={19} strokeWidth={1.6} />
-        </button>
-        <button
-          className={`rail-button ${mode === 'db' ? 'active' : ''}`}
-          title={`数据库  ${formatShortcut('⌘⇧D')}`}
-          aria-label="数据库"
-          onClick={() => setMode('db')}
-        >
-          <Database size={19} strokeWidth={1.6} />
         </button>
       </div>
       <div className="rail-bottom">

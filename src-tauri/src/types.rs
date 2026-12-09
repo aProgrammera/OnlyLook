@@ -72,6 +72,8 @@ pub struct DirEntry {
 pub struct FileContent {
     pub path: String,
     pub content: String,
+    /// 解码时识别出的源文件编码，如 UTF-8、GBK；界面只做展示。
+    pub encoding: String,
     pub size: u64,
     pub mtime_ms: f64,
     pub language: String,
@@ -81,6 +83,15 @@ pub struct FileContent {
     pub revision: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision_label: Option<String>,
+}
+
+/// 文件清单直接按切片序列化，避免为了返回给前端再克隆一份几十万条的 Vec。
+pub struct FileList(pub std::sync::Arc<Vec<String>>);
+
+impl Serialize for FileList {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_slice().serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,10 +136,10 @@ pub struct ReferenceResult {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// 符号在索引里只存一次；`id` 是前端用的稳定标识，拼出来就行，
+/// 不必每个符号再存一份 `路径:行:列:名字` 的字符串副本。
+#[derive(Debug, Clone)]
 pub struct SymbolInfo {
-    pub id: String,
     pub name: String,
     pub kind: String,
     pub file: String,
@@ -136,18 +147,46 @@ pub struct SymbolInfo {
     pub column: u32,
     pub end_line: u32,
     pub end_column: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
     pub signature: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
     pub language: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub package_name: Option<String>,
     pub depth: u32,
-    /// 索引时预拼接的模糊匹配键（name + container + file），不下发给前端。
-    #[serde(skip)]
-    pub search_key: String,
+}
+
+impl SymbolInfo {
+    pub fn id(&self) -> String {
+        format!("{}:{}:{}:{}", self.file, self.line, self.column, self.name)
+    }
+}
+
+impl Serialize for SymbolInfo {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SymbolInfo", 13)?;
+        state.serialize_field("id", &self.id())?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("kind", &self.kind)?;
+        state.serialize_field("file", &self.file)?;
+        state.serialize_field("line", &self.line)?;
+        state.serialize_field("column", &self.column)?;
+        state.serialize_field("endLine", &self.end_line)?;
+        state.serialize_field("endColumn", &self.end_column)?;
+        if let Some(container) = &self.container {
+            state.serialize_field("container", container)?;
+        }
+        state.serialize_field("signature", &self.signature)?;
+        if let Some(doc) = &self.doc {
+            state.serialize_field("doc", doc)?;
+        }
+        state.serialize_field("language", &self.language)?;
+        if let Some(package_name) = &self.package_name {
+            state.serialize_field("packageName", package_name)?;
+        }
+        state.serialize_field("depth", &self.depth)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -413,4 +452,36 @@ pub struct AppCommand {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symbol_info_serializes_the_contract_the_frontend_expects() {
+        let symbol = SymbolInfo {
+            name: "calculate".into(),
+            kind: "method".into(),
+            file: "src/Cost.java".into(),
+            line: 12,
+            column: 5,
+            end_line: 30,
+            end_column: 6,
+            container: Some("CostService".into()),
+            signature: "BigDecimal calculate(Long id)".into(),
+            doc: None,
+            language: "java".into(),
+            package_name: None,
+            depth: 1,
+        };
+        let value = serde_json::to_value(&symbol).unwrap();
+        assert_eq!(value["id"], "src/Cost.java:12:5:calculate");
+        assert_eq!(value["endLine"], 30);
+        assert_eq!(value["endColumn"], 6);
+        assert_eq!(value["container"], "CostService");
+        assert!(value.get("doc").is_none());
+        assert!(value.get("packageName").is_none());
+        assert_eq!(value["language"], "java");
+    }
 }

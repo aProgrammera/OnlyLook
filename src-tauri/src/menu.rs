@@ -78,7 +78,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
 
     let toggle_sidebar = command_item(&handle, "toggle-sidebar", "显示/隐藏侧栏")?;
     let show_code = command_item(&handle, "show-code", "打开代码视图")?;
-    let show_db = command_item(&handle, "show-db", "数据库")?;
     let toggle_theme = command_item(&handle, "toggle-theme", "切换日间/夜间主题")?;
     let toggle_wrap = command_item(&handle, "toggle-word-wrap", "自动换行")?;
     let toggle_minimap = command_item(&handle, "toggle-minimap", "代码缩略图")?;
@@ -96,7 +95,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
         &[
             &toggle_sidebar,
             &show_code,
-            &show_db,
             &toggle_theme,
             &toggle_wrap,
             &toggle_minimap,
@@ -150,7 +148,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
     let show_changes = command_item(&handle, "show-changes", "查看工作区变更")?;
     let file_history = command_item(&handle, "file-history", "文件历史")?;
     let selection_history = command_item(&handle, "selection-history", "选区历史")?;
-    let git_blame = command_item(&handle, "toggle-blame", "显示 Git Blame")?;
     let sep_git = separator(&handle)?;
     let refresh_git = command_item(&handle, "refresh-git", "刷新 Git 状态")?;
     let git_menu = Submenu::with_items(
@@ -162,7 +159,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             &show_changes,
             &file_history,
             &selection_history,
-            &git_blame,
             &sep_git,
             &refresh_git,
         ],
@@ -215,7 +211,6 @@ pub fn install(app: &mut tauri::App) -> tauri::Result<()> {
             "close-tab" => "close-tab",
             "toggle-sidebar" => "toggle-sidebar",
             "show-code" => "show-code",
-            "show-db" => "show-db",
             "toggle-theme" => "toggle-theme",
             "toggle-word-wrap" => "toggle-word-wrap",
             "toggle-minimap" => "toggle-minimap",

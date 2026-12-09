@@ -16,6 +16,7 @@ export function StatusBar() {
   const tabs = useEditorStore((state) => state.tabs)
   const activeTabId = useEditorStore((state) => state.activeTabId)
   const cursor = useEditorStore((state) => state.cursor)
+  const encoding = useEditorStore((state) => state.encoding) ?? 'UTF-8'
   const blameEnabled = useEditorStore((state) => state.blameEnabled)
   const toggleBlame = useEditorStore((state) => state.toggleBlame)
   const setMode = useUiStore((state) => state.setMode)
@@ -93,7 +94,16 @@ export function StatusBar() {
               Ln {cursor.line}, Col {cursor.column}
             </span>
             <span className="status-item dim">{languageName(language)}</span>
-            <span className="status-item dim">UTF-8</span>
+            <span
+              className="status-item dim"
+              title={
+                encoding === 'UTF-8'
+                  ? undefined
+                  : `按 ${encoding} 解码显示，只读，不会改写原文件`
+              }
+            >
+              {encoding}
+            </span>
             <span className="status-item dim">
               <Lock size={10} />
               只读

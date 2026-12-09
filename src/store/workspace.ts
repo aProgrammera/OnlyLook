@@ -33,17 +33,37 @@ interface WorkspaceState {
   refreshRepos: () => Promise<void>
   refreshStatuses: (roots?: string[]) => Promise<void>
   onFsChanged: (event: WorkspaceChangeEvent) => void
+  scheduleStatusRefresh: (roots: string[]) => void
+  flushStatusRefresh: () => void
   setIndexStatus: (status: IndexStatus) => void
   clearPendingFile: () => void
   reset: () => void
 }
 
+const STATUS_REFRESH_DELAY = 260
 let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null
+// 合并窗口内累积的待刷新仓库；窗口不可见时一直保留，等重新可见再统一补刷新。
+const pendingStatusRoots = new Set<string>()
 // 工作区每切换一次就递增：旧工作区在途的文件清单、仓库列表回来时据此作废。
 let workspaceGeneration = 0
 // 每个仓库只认最新一次状态请求，乱序回来的旧结果不覆盖新的。
 let statusRequestId = 0
 const latestStatusRequest = new Map<string, number>()
+
+function windowHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
+}
+
+function cancelStatusRefresh(): void {
+  if (statusRefreshTimer) clearTimeout(statusRefreshTimer)
+  statusRefreshTimer = null
+  pendingStatusRoots.clear()
+}
+
+// 后端为了让大仓库更快打开，不再同步返回完整 git status；缺失时前端异步补读。
+function needsStatuses(info: WorkspaceInfo): boolean {
+  return info.repos.length > 0 && !info.statuses?.length
+}
 
 function repoWithStatus(repo: RepoInfo, status: GitStatus): RepoInfo {
   return {
@@ -141,6 +161,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
   applyWorkspace: (info) => {
     workspaceGeneration += 1
     latestStatusRequest.clear()
+    cancelStatusRefresh()
     setWorkspaceRoot(info.path)
     set({
       workspace: info,
@@ -160,6 +181,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       ].slice(0, 12),
       lastWorkspace: info.path
     })
+    if (needsStatuses(info)) void get().refreshStatuses()
   },
   loadFiles: async () => {
     const generation = workspaceGeneration
@@ -178,6 +200,29 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     try {
       const info = await api.workspace.refreshRepos()
       if (!info || generation !== workspaceGeneration) return
+      if (needsStatuses(info)) {
+        // 轻量的仓库信息没有状态：先沿用已有的状态和计数，避免界面闪回「0 个改动」，随后补读。
+        const previous = get()
+        const roots = new Set(info.repos.map((repo) => repo.root))
+        const kept = Object.fromEntries(
+          Object.entries(previous.statuses).filter(([root]) => roots.has(root))
+        )
+        const repos = info.repos.map((repo) => {
+          const old = previous.repos.find((item) => item.root === repo.root)
+          return old
+            ? {
+                ...repo,
+                upstream: old.upstream,
+                ahead: old.ahead,
+                behind: old.behind,
+                changeCount: old.changeCount
+              }
+            : repo
+        })
+        set({ workspace: info, repos, statuses: kept })
+        void get().refreshStatuses()
+        return
+      }
       set({
         workspace: info,
         repos: info.repos,
@@ -190,6 +235,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
     }
   },
   refreshStatuses: async (roots) => {
+    const generation = workspaceGeneration
     const { repos } = get()
     if (!repos.length) {
       set({ statuses: {} })
@@ -207,7 +253,7 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
           status = null
         }
         // 同一仓库已有更新的请求，或期间切换了工作区：这次的结果作废。
-        if (latestStatusRequest.get(repo.root) !== request) return
+        if (generation !== workspaceGeneration || latestStatusRequest.get(repo.root) !== request) return
         latestStatusRequest.delete(repo.root)
         set((state) => {
           const statuses = { ...state.statuses }
@@ -228,18 +274,30 @@ export const useWorkspaceStore = create<WorkspaceState>((set, get) => ({
       // 文件清单只在命令面板需要时才重建，这里仅标记过期。
       set((state) => ({ treeVersion: state.treeVersion + 1, fileListLoaded: false }))
     }
-    if (event.gitRoots.length) {
-      if (statusRefreshTimer) clearTimeout(statusRefreshTimer)
-      statusRefreshTimer = setTimeout(() => {
-        void get().refreshStatuses(event.gitRoots)
-      }, 260)
-    }
+    get().scheduleStatusRefresh(event.gitRoots)
+  },
+  // workspace:changed 与 git:changed 对同一次变化会各来一次，统一在这里合并：
+  // 同一窗口内每个仓库只跑一次 git status（大仓库上 --untracked-files=all 很贵）。
+  scheduleStatusRefresh: (roots) => {
+    if (!roots.length) return
+    for (const root of roots) pendingStatusRoots.add(root)
+    if (windowHidden() || statusRefreshTimer) return
+    statusRefreshTimer = setTimeout(() => get().flushStatusRefresh(), STATUS_REFRESH_DELAY)
+  },
+  flushStatusRefresh: () => {
+    if (statusRefreshTimer) clearTimeout(statusRefreshTimer)
+    statusRefreshTimer = null
+    if (windowHidden() || !pendingStatusRoots.size) return
+    const roots = [...pendingStatusRoots]
+    pendingStatusRoots.clear()
+    void get().refreshStatuses(roots)
   },
   setIndexStatus: (indexStatus) => set({ indexStatus }),
   clearPendingFile: () => set({ pendingFile: null }),
   reset: () => {
     workspaceGeneration += 1
     latestStatusRequest.clear()
+    cancelStatusRefresh()
     set({
       workspace: null,
       fileList: [],

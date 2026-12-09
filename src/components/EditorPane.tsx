@@ -9,6 +9,7 @@ import {
   setLineHistoryHandler
 } from '@/lib/blame'
 import { setActiveEditor } from '@/lib/editorBridge'
+import { showEditorContextMenu } from '@/lib/editorContext'
 import { formatBytes } from '@/lib/format'
 import { revealLabel } from '@/lib/platform'
 import { repoFilePath, repoForFile } from '@/lib/path'
@@ -52,8 +53,8 @@ export function EditorPane() {
   const tab = tabs.find((item) => item.id === activeTabId) as Tab | undefined
   const containerRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
-  const currentTabRef = useRef<string | null>(null)
-  const lastModelRef = useRef<{ path: string; revision?: string } | null>(null)
+  // 编辑器里实际显示的模型属于哪个标签；正在加载的标签不算，所以不能用 activeTabId 代替。
+  const lastModelRef = useRef<{ id: string; path: string; revision?: string } | null>(null)
   const loadToken = useRef(0)
   const blameToken = useRef(0)
 
@@ -62,7 +63,10 @@ export function EditorPane() {
   const [error, setError] = useState<string | null>(null)
   const [binary, setBinary] = useState(false)
   const [runtime, setRuntime] = useState<MonacoRuntime | null>(null)
-  const [reloadNonce, setReloadNonce] = useState(0)
+  // 内容被外部改写，或 .git 元数据变化（提交、切分支）后递增，让 blame 重新读取。
+  const [blameNonce, setBlameNonce] = useState(0)
+  const [retryNonce, setRetryNonce] = useState(0)
+  const setEncoding = useEditorStore((state) => state.setEncoding)
 
   const repo = useMemo(() => (tab ? repoForFile(repos, tab.path) : null), [repos, tab?.path])
   const repoRel = useMemo(() => (tab && repo ? repoFilePath(repo, tab.path) : null), [repo, tab?.path])
@@ -81,9 +85,17 @@ export function EditorPane() {
   useEffect(() => {
     if (!runtime) return
     if (lastWorkspacePath !== null && lastWorkspacePath !== workspacePath) {
+      // 同名标签在新工作区里 tab id 不变，加载副作用不会因为路径相同而重跑。
+      // 先把编辑器从旧模型上摘下来，再清缓存，避免显示已销毁的模型。
+      editorRef.current?.setModel(null)
+      lastModelRef.current = null
+      loadToken.current += 1
       runtime.clearModels()
       // 视图状态按标签 id 记录，而 id 只由路径决定，新工作区的同名文件不能沿用旧工作区的滚动位置。
       viewStates.clear()
+      setFile(null)
+      setError(null)
+      setBinary(false)
     }
     lastWorkspacePath = workspacePath ?? null
   }, [workspacePath, runtime])
@@ -100,17 +112,23 @@ export function EditorPane() {
       setCursor(event.position.lineNumber, event.position.column)
     })
     const focusListener = editor.onDidFocusEditorText(() => {
-      const state = useEditorStore.getState()
-      const active = state.tabs.find((item) => item.id === state.activeTabId)
-      setActiveEditor(editor, active?.path ?? null, active?.revision)
+      const shown = lastModelRef.current
+      setActiveEditor(editor, shown?.path ?? null, shown?.revision)
     })
     const resize = new ResizeObserver(() => editor.layout())
     resize.observe(container)
     const blameClicks = runtime.attachBlameClicks(editor)
+    const contextMenu = editor.onContextMenu((event) => {
+      showEditorContextMenu(editor, event, lastModelRef.current?.path ?? null, runtime.monaco)
+    })
     return () => {
+      // 切到 Git 视图会卸载编辑器，回来时要能回到原来的滚动位置。
+      const shown = lastModelRef.current
+      if (shown && editor.getModel()) viewStates.set(shown.id, editor.saveViewState())
       cursorListener.dispose()
       focusListener.dispose()
       blameClicks.dispose()
+      contextMenu.dispose()
       resize.disconnect()
       editor.dispose()
       editorRef.current = null
@@ -134,13 +152,9 @@ export function EditorPane() {
       setLoading(false)
       return
     }
-    const previous = currentTabRef.current
-    if (previous && editor.getModel()) {
-      viewStates.set(previous, editor.saveViewState())
-      const previousTab = useEditorStore.getState().tabs.find((item) => item.id === previous)
-      if (previousTab) runtime.unpinModel(previousTab.path, previousTab.revision)
-    }
-    currentTabRef.current = tab.id
+    // 以编辑器里真正显示的模型为准：快速 A→B→C 时 B 还没加载完，不能把 A 的位置记到 B 名下。
+    const shown = lastModelRef.current
+    if (shown && editor.getModel()) viewStates.set(shown.id, editor.saveViewState())
     const token = ++loadToken.current
     // 先记住上次光标位置：setModel 触发的 1:1 光标事件会覆盖 store 里的记录。
     const resumeAt = useEditorStore.getState().positions[tab.id] ?? null
@@ -148,7 +162,6 @@ export function EditorPane() {
     setError(null)
     setBinary(false)
     setFile(null)
-    setActiveEditor(editor, tab.path, tab.revision)
 
     void runtime.getWorkspaceModel(tab.path, {
       revision: tab.revision,
@@ -158,10 +171,13 @@ export function EditorPane() {
       .then((loaded) => {
         if (token !== loadToken.current || !editorRef.current) return
         const currentEditor = editorRef.current
+        const previous = lastModelRef.current
         currentEditor.setModel(loaded.model)
         if (loaded.file?.language) runtime.highlightLanguage(loaded.file.language)
         runtime.pinModel(tab.path, tab.revision)
-        lastModelRef.current = { path: tab.path, revision: tab.revision }
+        // 取消 pin 的是编辑器上一个真正显示的模型，不依赖上一个标签是否还在 store 里。
+        if (previous && previous.id !== tab.id) runtime.unpinModel(previous.path, previous.revision)
+        lastModelRef.current = { id: tab.id, path: tab.path, revision: tab.revision }
         setFile(loaded.file)
         setBinary(Boolean(loaded.file?.isBinary))
         setLoading(false)
@@ -188,10 +204,21 @@ export function EditorPane() {
       })
       .catch((loadError) => {
         if (token !== loadToken.current) return
+        // 工作区切换作废了这次加载：重新加载当前标签，别让界面停在加载中。
+        if (runtime.isModelLoadCanceled(loadError)) {
+          setRetryNonce((nonce) => nonce + 1)
+          return
+        }
+        const previous = lastModelRef.current
+        if (previous) runtime.unpinModel(previous.path, previous.revision)
+        lastModelRef.current = null
+        // 编辑器还挂着上一个文件的模型，F12 和层级会拿旧文件的行文本去查新路径。
+        editorRef.current?.setModel(null)
+        setActiveEditor(editor, null)
         setError(loadError instanceof Error ? loadError.message : String(loadError))
         setLoading(false)
       })
-  }, [tab?.id, tab?.path, tab?.revision, runtime])
+  }, [tab?.id, tab?.path, tab?.revision, runtime, workspacePath, retryNonce])
 
   useEffect(() => {
     return () => {
@@ -212,7 +239,11 @@ export function EditorPane() {
     useEditorStore.getState().clearReveal()
   }, [reveal?.nonce, tab?.id, tab?.path, tab?.revision, runtime])
 
-  // reloadNonce：文件在外部被改写后内容已刷新，行标注要跟着重取，否则会和新的行号错位。
+  useEffect(() => {
+    setEncoding(file?.encoding ?? null)
+  }, [file])
+
+  // blameNonce：文件内容被外部改写或提交、切分支之后，行标注要重取，否则会和新的行号错位。
   useEffect(() => {
     if (!runtime) return
     const token = ++blameToken.current
@@ -233,9 +264,33 @@ export function EditorPane() {
       })
     return () => {
       canceled = true
-      if (token === blameToken.current) setBlameData(null, [])
     }
-  }, [blameEnabled, tab?.id, tab?.path, tab?.revision, repo?.root, repoRel, runtime, reloadNonce])
+  }, [blameEnabled, tab?.id, tab?.path, tab?.revision, repo?.root, repoRel, runtime, blameNonce, workspacePath])
+
+  // 切换文件或离开代码视图时清掉标注；只是重取（nonce 变化）时保留旧标注，避免闪烁。
+  useEffect(() => {
+    setBlameData(null, [])
+  }, [tab?.id, workspacePath])
+  useEffect(() => () => setBlameData(null, []), [])
+
+  useEffect(() => {
+    if (!repo) return
+    const root = repo.root
+    let disposed = false
+    let unlisten: (() => void) | null = null
+    void events
+      .onGitChanged((event) => {
+        if (event.roots.includes(root)) setBlameNonce((nonce) => nonce + 1)
+      })
+      .then((fn) => {
+        if (disposed) fn()
+        else unlisten = fn
+      })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [repo?.root])
 
   useEffect(() => {
     if (!tab || !repo) return
@@ -243,7 +298,7 @@ export function EditorPane() {
       void useGitStore.getState().peekHistory(tab.path, line)
     })
     return () => setLineHistoryHandler(null)
-  }, [tab?.path, repo?.root])
+  }, [tab?.path, repo?.root, workspacePath])
 
   useEffect(() => {
     if (!runtime) return
@@ -251,19 +306,19 @@ export function EditorPane() {
     let disposed = false
     let unlisten: (() => void) | null = null
     void events.onWorkspaceChanged((event) => {
-      // 后台标签的模型直接失效，切回时重新读盘；活动标签下面原地刷新。
-      currentRuntime.invalidateModels(event.paths)
+      // 后台标签的模型失效在 App 里统一处理；活动标签在这里原地刷新。
       if (!tab || tab.revision) return
       if (!event.paths.includes(tab.path)) return
       // 整体替换内容会把光标和滚动条复位到开头，原地刷新后要回到用户刚才看的位置。
-      const viewState = editorRef.current?.saveViewState() ?? null
+      const viewState = lastModelRef.current?.id === tab.id ? editorRef.current?.saveViewState() ?? null : null
       void currentRuntime.reloadModel(tab.path)
-        .then((next) => {
-          if (!next || currentTabRef.current !== tab.id) return
+        .then(({ file: next, changed }) => {
+          if (!changed || lastModelRef.current?.id !== tab.id) return
           if (viewState) editorRef.current?.restoreViewState(viewState)
           setFile(next)
           setBinary(next.isBinary)
-          setReloadNonce((nonce) => nonce + 1)
+          setBlameData(null, [])
+          setBlameNonce((nonce) => nonce + 1)
         })
         .catch(() => {
           // Keep the last readable content when a file disappears mid-read.
@@ -307,33 +362,7 @@ export function EditorPane() {
           <p>{error}</p>
           <button
             className="secondary-button"
-            onClick={() => {
-              setError(null)
-              const editor = editorRef.current
-              if (editor && tab && runtime) {
-                setLoading(true)
-                void runtime.getWorkspaceModel(tab.path, {
-                  revision: tab.revision,
-                  repoRoot: tab.repoRoot,
-                  repoPath: tab.repoPath
-                })
-                  .then((loaded) => {
-                    if (currentTabRef.current !== tab.id) return
-                    editor.setModel(loaded.model)
-                    // 不 pin 的话，这个正在显示的模型会在下次外部修改时被当作后台缓存释放掉。
-                    runtime.pinModel(tab.path, tab.revision)
-                    lastModelRef.current = { path: tab.path, revision: tab.revision }
-                    setFile(loaded.file)
-                    setBinary(Boolean(loaded.file?.isBinary))
-                    setLoading(false)
-                  })
-                  .catch((retryError) => {
-                    if (currentTabRef.current !== tab.id) return
-                    setError(retryError instanceof Error ? retryError.message : String(retryError))
-                    setLoading(false)
-                  })
-              }
-            }}
+            onClick={() => setRetryNonce((nonce) => nonce + 1)}
           >
             <RotateCw size={13} />
             重试

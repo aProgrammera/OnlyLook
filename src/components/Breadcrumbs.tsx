@@ -21,7 +21,7 @@ export function Breadcrumbs() {
   const tab = tabs.find((item) => item.id === activeTabId)
 
   useEffect(() => {
-    if (!tab) {
+    if (!tab || tab.revision) {
       setSymbols([])
       return
     }
@@ -37,11 +37,11 @@ export function Breadcrumbs() {
     return () => {
       canceled = true
     }
-  }, [tab?.path, indexPhase])
+  }, [tab?.path, tab?.revision, indexPhase])
 
   const pathParts = useMemo(() => (tab ? tab.path.split('/') : []), [tab?.path])
   const symbolTrail = useMemo(() => {
-    if (!tab) return []
+    if (!tab || tab.revision) return []
     return symbols
       .filter(
         (symbol) =>

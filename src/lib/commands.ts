@@ -106,6 +106,13 @@ export const COMMANDS: CommandDescriptor[] = [
     when: 'file'
   },
   {
+    id: 'copy-absolute-path',
+    title: '复制当前文件绝对路径',
+    category: '文件',
+    keywords: 'copy absolute full path',
+    when: 'file'
+  },
+  {
     id: 'reveal',
     title: revealLabel,
     category: '文件',
@@ -204,14 +211,6 @@ export const COMMANDS: CommandDescriptor[] = [
     category: '视图',
     shortcut: '⌘⇧C',
     keywords: 'code reader files',
-    when: 'always'
-  },
-  {
-    id: 'show-db',
-    title: '打开数据库',
-    category: '视图',
-    shortcut: '⌘⇧D',
-    keywords: 'database table sql',
     when: 'always'
   },
   {

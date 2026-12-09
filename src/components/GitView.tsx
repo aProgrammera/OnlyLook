@@ -40,7 +40,7 @@ export function GitView() {
 
   useEffect(() => {
     if (repos.length) ensureRepo(activeFile()?.path ?? null)
-  }, [repos.length])
+  }, [repos, repoRoot])
 
   if (!workspace) return null
 

@@ -77,6 +77,9 @@ interface GitState {
 
 const ALL_SCOPE: GitScope = { kind: 'all', value: null, label: '全部分支' }
 let peekSerial = 0
+let workingDiffRequestId = 0
+const LIGHT_REFRESH_DELAY = 350
+let lightRefresh: Promise<void> | null = null
 
 interface SavedGitView {
   scope: GitScope
@@ -102,6 +105,8 @@ function emptyGraph(): GraphResult {
 
 // 每次加载递增；结果回来时序号已变，说明用户已切到别的范围或仓库，过期结果一律丢弃。
 let logRequestId = 0
+// setRepo 内部有多段 await，切仓库后旧仓库的恢复逻辑不能继续往新仓库上套。
+let repoRequestId = 0
 
 function statusFor(repoRoot: string | null): GitStatus | null {
   if (!repoRoot) return null
@@ -161,7 +166,9 @@ export const useGitStore = create<GitState>((set, get) => ({
     set({ listOpen: next })
     saveJson('glance:gitListOpen', next)
   },
-  resetForWorkspace: () =>
+  resetForWorkspace: () => {
+    repoRequestId += 1
+    gitStale = false
     set({
       repoRoot: null,
       gitTab: 'history',
@@ -181,7 +188,8 @@ export const useGitStore = create<GitState>((set, get) => ({
       diff: null,
       fileHistoryPath: null,
       commitSearch: ''
-    }),
+    })
+  },
   ensureRepo: (preferredPath) => {
     const state = useWorkspaceStore.getState()
     const repos = state.repos
@@ -192,19 +200,26 @@ export const useGitStore = create<GitState>((set, get) => ({
     const current = get().repoRoot
     if (current && repos.some((repo) => repo.root === current)) return
     const fromFile = preferredPath ? repoForFile(repos, preferredPath) : null
-    const withChanges = repos.find((repo) => repo.changeCount > 0)
+    const withChanges = repos.find(
+      (repo) => (state.statuses[repo.root]?.files.length ?? repo.changeCount) > 0
+    )
     const next = fromFile ?? withChanges ?? repos[0]
     void get().setRepo(next.root)
   },
   setRepo: async (root) => {
+    const request = ++repoRequestId
     const repo = repoForRoot(root)
     const status = statusFor(root)
     const branch = status?.branch ?? repo?.branch ?? null
     // 空仓库（还没有任何提交）没有 HEAD，按分支查日志会直接报 fatal。
     const hasHead = Boolean(status?.head ?? repo?.head)
     const saved = loadJson<SavedGitView | null>(viewKey(root), null)
-    // 文件历史需要额外的 fileHistoryPath，暂不恢复；其余引用在加载后校验。
-    const restored = saved?.scope && saved.scope.kind !== 'file' ? saved.scope : null
+    // 文件历史和行历史依赖额外的文件路径，暂不恢复；其余引用在加载后校验。
+    const restored =
+      saved?.scope &&
+      (saved.scope.kind === 'all' || saved.scope.kind === 'branch' || saved.scope.kind === 'tag')
+        ? saved.scope
+        : null
     const scope: GitScope =
       restored ?? (branch && hasHead ? { kind: 'branch', value: branch, label: branch } : ALL_SCOPE)
     set({
@@ -223,6 +238,7 @@ export const useGitStore = create<GitState>((set, get) => ({
       error: null
     })
     await get().loadRefs()
+    if (request !== repoRequestId || get().repoRoot !== root) return
     // 保存的分支可能已经被删除，回退到全部分支。
     const current = get().scope
     if (
@@ -232,6 +248,7 @@ export const useGitStore = create<GitState>((set, get) => ({
       set({ scope: ALL_SCOPE })
     }
     await get().loadLog(true)
+    if (request !== repoRequestId || get().repoRoot !== root) return
     if (saved?.selectedHash) {
       const found = get().commits.some((commit) => commit.hash === saved.selectedHash)
       const target = found ? saved.selectedHash : get().commits[0]?.hash
@@ -380,21 +397,36 @@ export const useGitStore = create<GitState>((set, get) => ({
     const root = get().repoRoot
     if (!root) return
     const staged = file.kind === 'staged'
-    const current = () =>
-      get().repoRoot === root && get().selectedWorkingFile?.path === file.path
-    set({ selectedWorkingFile: file, selectedCommitFile: null, diffLoading: true, diff: null })
+    const before = get()
+    // 状态刷新会重新选中当前文件：已有 diff 时静默重取，请求回来再替换，不清空也不转圈，滚动位置才不会丢。
+    const silent =
+      before.diff !== null &&
+      before.selectedWorkingFile?.path === file.path &&
+      before.selectedWorkingFile.kind === file.kind
+    const request = ++workingDiffRequestId
+    // 同一个文件可能同时出现在已暂存和未暂存两组，路径相同也要分清是哪一次请求。
+    const current = () => get().repoRoot === root && request === workingDiffRequestId
+    set(
+      silent
+        ? { selectedWorkingFile: file, selectedCommitFile: null }
+        : { selectedWorkingFile: file, selectedCommitFile: null, diffLoading: true, diff: null }
+    )
     try {
       const diff = await api.git.workingDiff(root, file.path, staged, file.origPath, file.status)
       if (!current()) return
       set({ diff, diffLoading: false })
     } catch (error) {
       if (!current()) return
+      // 静默刷新失败时继续显示旧 diff，文件若已被还原，紧随其后的状态刷新会把它移出列表。
+      if (silent) return
       set({ diffLoading: false, error: error instanceof Error ? error.message : String(error) })
     }
   },
   setDiffMode: (diffMode) => set({ diffMode }),
-  clearWorkingSelection: () =>
-    set({ selectedWorkingFile: null, diff: null, diffLoading: false, error: null }),
+  clearWorkingSelection: () => {
+    workingDiffRequestId += 1
+    set({ selectedWorkingFile: null, diff: null, diffLoading: false, error: null })
+  },
   setIgnoreWhitespace: (ignoreWhitespace) => set({ ignoreWhitespace }),
   setRefsFilter: (refsFilter) => set({ refsFilter }),
   setCommitSearch: (commitSearch) => set({ commitSearch }),
@@ -403,6 +435,7 @@ export const useGitStore = create<GitState>((set, get) => ({
     await get().loadLog(true)
   },
   openFileHistory: async (path) => {
+    const request = ++repoRequestId
     const workspace = useWorkspaceStore.getState()
     if (!workspace.workspace) return
     const repo = repoForFile(workspace.repos, path)
@@ -426,6 +459,7 @@ export const useGitStore = create<GitState>((set, get) => ({
       error: null
     })
     await get().loadRefs()
+    if (request !== repoRequestId || get().repoRoot !== repo.root) return
     await get().loadLog(true)
   },
   peekHistory: async (path, line, endLine) => {
@@ -468,6 +502,7 @@ export const useGitStore = create<GitState>((set, get) => ({
     }
   },
   openLineHistory: async (path, line, endLine) => {
+    const request = ++repoRequestId
     const workspace = useWorkspaceStore.getState()
     if (!workspace.workspace) return
     const repo = repoForFile(workspace.repos, path)
@@ -501,6 +536,7 @@ export const useGitStore = create<GitState>((set, get) => ({
       error: null
     })
     await get().loadRefs()
+    if (request !== repoRequestId || get().repoRoot !== repo.root) return
     await get().loadLog(true)
   },
   openFileHistoryForCurrent: async () => {
@@ -529,13 +565,35 @@ export const useGitStore = create<GitState>((set, get) => ({
     await get().loadRefs()
     await get().loadLog(true)
   },
-  refreshLight: async () => {
-    const root = get().repoRoot
-    if (!root) return
-    await get().loadRefs()
-    if (get().gitTab === 'history') await get().loadLog(true)
+  // 短时间内的多次 .git 变化（一次提交会连写 index、HEAD、refs）合并成一次重载。
+  refreshLight: () => {
+    lightRefresh ??= new Promise<void>((resolve) => {
+      setTimeout(() => {
+        lightRefresh = null
+        void (async () => {
+          const root = get().repoRoot
+          if (!root) return
+          await get().loadRefs()
+          if (get().gitTab === 'history') await get().loadLog(true)
+        })().finally(resolve)
+      }, LIGHT_REFRESH_DELAY)
+    })
+    return lightRefresh
   }
 }))
+
+// 代码视图下发生的 .git 变化没有刷新分支和提交列表，切到 Git 视图时需要补一次。
+let gitStale = false
+
+export function markGitStale(): void {
+  gitStale = true
+}
+
+export function takeGitStale(): boolean {
+  const stale = gitStale
+  gitStale = false
+  return stale
+}
 
 export function repoOf(repoRoot: string | null): RepoInfo | null {
   return repoForRoot(repoRoot)

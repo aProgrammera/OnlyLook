@@ -3,12 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type {
   AppCommand,
   AppState,
-  DbColumn,
   CallHierarchy,
-  DbConnection,
-  DbForeignKey,
-  DbQueryResult,
-  DbTable,
   DefinitionRequest,
   DirEntry,
   FileContent,
@@ -122,35 +117,6 @@ export const api = {
       call<GitBlameLine[]>('git_blame', { repoRoot, path }),
     fileAtRev: (repoRoot: string, rev: string, path: string) =>
       call<FileContent>('git_file_at_rev', { repoRoot, rev, path })
-  },
-  db: {
-    connections: () => call<DbConnection[]>('db_list_connections'),
-    save: (conn: DbConnection, password?: string) =>
-      call<DbConnection>('db_save_connection', { conn, password: password ?? null }),
-    remove: (id: string) => call<void>('db_delete_connection', { id }),
-    connect: (id: string) => call<void>('db_connect', { id }),
-    disconnect: (id: string) => call<void>('db_disconnect', { id }),
-    cancel: (id: string) => call<void>('db_cancel', { id }),
-    tables: (id: string) => call<DbTable[]>('db_list_tables', { id }),
-    columns: (id: string, table: string) => call<DbColumn[]>('db_columns', { id, table }),
-    query: (id: string, sql: string, limit?: number, offset?: number) =>
-      call<DbQueryResult>('db_query', {
-        id,
-        sql,
-        limit: limit ?? null,
-        offset: offset ?? null
-      }),
-    tableRows: (id: string, table: string, limit?: number, offset?: number) =>
-      call<DbQueryResult>('db_table_rows', {
-        id,
-        table,
-        limit: limit ?? null,
-        offset: offset ?? null
-      }),
-    foreignKeys: (id: string, table: string) =>
-      call<DbForeignKey[]>('db_foreign_keys', { id, table }),
-    follow: (id: string, table: string, column: string, value: string) =>
-      call<DbQueryResult>('db_follow', { id, table, column, value })
   }
 }
 
@@ -162,5 +128,7 @@ export const events = {
   onGitChanged: (callback: (event: { roots: string[] }) => void): Promise<UnlistenFn> =>
     listen<{ roots: string[] }>('git:changed', (event) => callback(event.payload)),
   onIndexStatus: (callback: (status: IndexStatus) => void): Promise<UnlistenFn> =>
-    listen<IndexStatus>('index:status', (event) => callback(event.payload))
+    listen<IndexStatus>('index:status', (event) => callback(event.payload)),
+  onWatchError: (callback: (message: string) => void): Promise<UnlistenFn> =>
+    listen<string>('workspace:watch-error', (event) => callback(event.payload))
 }

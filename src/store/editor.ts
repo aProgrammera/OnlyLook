@@ -76,6 +76,9 @@ interface EditorState {
   blameEnabled: boolean
   reveal: RevealRequest | null
   cursor: { line: number; column: number }
+  // cursor 属于哪个标签：新标签还在加载时 cursor 仍是上一个标签的，不能当作它的位置。
+  cursorTabId: string | null
+  encoding: string | null
   history: HistoryEntry[]
   historyIndex: number
   enterWorkspace: (path: string) => void
@@ -90,6 +93,7 @@ interface EditorState {
   navigateBack: () => void
   navigateForward: () => void
   setCursor: (line: number, column: number) => void
+  setEncoding: (encoding: string | null) => void
   setReveal: (tabId: string, line: number, column: number, endLine?: number, endColumn?: number) => void
   clearReveal: () => void
   setFontSize: (size: number) => void
@@ -185,6 +189,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
     })
   }
 
+  // 历史条目记录的是打开时的位置；离开前把用户实际停留的光标写回，后退才会回到离开处。
+  const saveCursorToHistory = (): void => {
+    const { history, historyIndex, activeTabId, cursor, cursorTabId } = get()
+    const entry = history[historyIndex]
+    if (!entry || entry.tabId !== activeTabId || cursorTabId !== activeTabId) return
+    if (entry.line === cursor.line && entry.column === cursor.column) return
+    const next = history.slice()
+    next[historyIndex] = { ...entry, line: cursor.line, column: cursor.column }
+    set({ history: next })
+  }
+
   const savePrefs = (): void => {
     const state = get()
     saveJson('glance:editorPrefs', {
@@ -208,6 +223,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
     blameEnabled: Boolean(prefs.blameEnabled),
     reveal: null,
     cursor: { line: 1, column: 1 },
+    cursorTabId: null,
+    encoding: null,
     history: [],
     historyIndex: -1,
     enterWorkspace: (path) => {
@@ -238,10 +255,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
         history: [],
         historyIndex: -1,
         reveal: null,
-        cursor: { line: 1, column: 1 }
+        cursor: { line: 1, column: 1 },
+        cursorTabId: null
       })
     },
     openFile: (path, options = {}) => {
+      if (!options.fromHistory) saveCursorToHistory()
       const state = get()
       const id = tabId(path, options.revision)
       const existing = state.tabs.find((tab) => tab.id === id)
@@ -345,11 +364,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
     closeOtherTabs: (id) => {
       const state = get()
-      const tabs = state.tabs.filter((tab) => tab.id === id || tab.pinned)
+      const target = state.tabs.find((tab) => tab.id === id)
+      if (!target) return
       set({
-        tabs,
-        activeTabId: tabs.some((tab) => tab.id === state.activeTabId) ? state.activeTabId : id,
-        previewTabId: state.previewTabId && tabs.some((tab) => tab.id === state.previewTabId) ? state.previewTabId : null
+        tabs: [target],
+        activeTabId: id,
+        previewTabId: state.previewTabId === id ? id : null,
+        reveal: state.reveal?.tabId === id ? state.reveal : null,
+        positions: id in state.positions ? { [id]: state.positions[id] } : {}
       })
       persist()
     },
@@ -389,6 +411,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     navigateBack: () => {
       const state = get()
       if (state.historyIndex <= 0) return
+      saveCursorToHistory()
       const index = state.historyIndex - 1
       const entry = state.history[index]
       set({ historyIndex: index })
@@ -405,6 +428,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     navigateForward: () => {
       const state = get()
       if (state.historyIndex >= state.history.length - 1) return
+      saveCursorToHistory()
       const index = state.historyIndex + 1
       const entry = state.history[index]
       set({ historyIndex: index })
@@ -419,8 +443,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       })
     },
     setCursor: (line, column) => {
-      const current = get().cursor
-      if (current.line === line && current.column === column) return
+      const { cursor: current, cursorTabId, activeTabId } = get()
+      if (current.line === line && current.column === column && cursorTabId === activeTabId) return
       cursorPending = { line, column }
       if (cursorFrame) return
       cursorFrame = requestAnimationFrame(() => {
@@ -429,14 +453,24 @@ export const useEditorStore = create<EditorState>((set, get) => {
         cursorPending = null
         if (!next) return
         const state = get()
-        if (state.cursor.line === next.line && state.cursor.column === next.column) return
         const active = state.activeTabId
+        if (
+          state.cursor.line === next.line &&
+          state.cursor.column === next.column &&
+          state.cursorTabId === active
+        ) {
+          return
+        }
         set({
           cursor: next,
+          cursorTabId: active,
           positions: active ? { ...state.positions, [active]: next } : state.positions
         })
         persist()
       })
+    },
+    setEncoding: (encoding) => {
+      if (get().encoding !== encoding) set({ encoding })
     },
     setReveal: (tabId, line, column, endLine, endColumn) =>
       set({
@@ -473,10 +507,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activeTabId: null,
         previewTabId: null,
         recentFiles: [],
+        positions: {},
         history: [],
         historyIndex: -1,
         reveal: null,
-        cursor: { line: 1, column: 1 }
+        cursor: { line: 1, column: 1 },
+        cursorTabId: null,
+        encoding: null
       })
     }
   }

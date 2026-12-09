@@ -41,8 +41,8 @@
     ],
     "category": "DeveloperTool",
     "copyright": "OnlyLook",
-    "shortDescription": "Look at code, history, and data.",
-    "longDescription": "A reader for source code, Git history, and databases.",
+    "shortDescription": "Look at code and Git history.",
+    "longDescription": "A local reader for source code and Git history.",
     "macOS": {
       "minimumSystemVersion": "10.15"
     }

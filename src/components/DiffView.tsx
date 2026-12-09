@@ -8,6 +8,7 @@ import {
   Rows3
 } from 'lucide-react'
 import type { GitDiff } from '@shared/types'
+import { showEditorContextMenu } from '@/lib/editorContext'
 import { loadMonaco, type MonacoRuntime } from '@/lib/monaco'
 import type * as monaco from 'monaco-editor'
 import { FileIcon } from './FileIcon'
@@ -40,6 +41,8 @@ export function DiffView({
   const containerRef = useRef<HTMLDivElement>(null)
   const editorRef = useRef<monaco.editor.IStandaloneDiffEditor | null>(null)
   const modelsRef = useRef<[monaco.editor.ITextModel, monaco.editor.ITextModel] | null>(null)
+  // 当前模型对应的内容；状态刷新重新拉到同样的 diff 时据此跳过模型替换。
+  const shownRef = useRef<{ key: string; old: string; new: string; language: string } | null>(null)
   const diffMode = useGitStore((state) => state.diffMode)
   const ignoreWhitespace = useGitStore((state) => state.ignoreWhitespace)
   const setDiffMode = useGitStore((state) => state.setDiffMode)
@@ -66,14 +69,19 @@ export function DiffView({
       runtime.diffOptions(diffMode, ignoreWhitespace, fontSize, wordWrap)
     )
     editorRef.current = editor
+    const menus = [editor.getOriginalEditor(), editor.getModifiedEditor()].map((pane) =>
+      pane.onContextMenu((event) => showEditorContextMenu(pane, event, null, runtime.monaco))
+    )
     const resize = new ResizeObserver(() => editor.layout())
     resize.observe(container)
     return () => {
+      menus.forEach((menu) => menu.dispose())
       resize.disconnect()
       editor.dispose()
       editorRef.current = null
       modelsRef.current?.forEach((model) => model.dispose())
       modelsRef.current = null
+      shownRef.current = null
     }
   }, [runtime])
 
@@ -94,8 +102,27 @@ export function DiffView({
       editor.setModel(null)
       modelsRef.current?.forEach((model) => model.dispose())
       modelsRef.current = null
+      shownRef.current = null
       return
     }
+    const key = `${diff.mode}:${diff.revision ?? ''}:${diff.path}`
+    const shown = shownRef.current
+    if (
+      shown &&
+      shown.key === key &&
+      shown.language === diff.language &&
+      shown.old === diff.oldContent &&
+      shown.new === diff.newContent
+    ) {
+      return
+    }
+    // 同一个文件的内容变了：替换模型后回到刚才的滚动位置，不然每次外部保存都会跳回顶部。
+    const panes = [editor.getOriginalEditor(), editor.getModifiedEditor()]
+    const scroll =
+      shown?.key === key
+        ? panes.map((pane) => ({ top: pane.getScrollTop(), left: pane.getScrollLeft() }))
+        : null
+    runtime.highlightLanguage(diff.language)
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
     const original = runtime.monaco.editor.createModel(
       diff.oldContent,
@@ -111,6 +138,10 @@ export function DiffView({
     modelsRef.current = [original, modified]
     editor.setModel({ original, modified })
     previous?.forEach((model) => model.dispose())
+    shownRef.current = { key, old: diff.oldContent, new: diff.newContent, language: diff.language }
+    scroll?.forEach((position, index) => {
+      panes[index].setScrollPosition({ scrollTop: position.top, scrollLeft: position.left })
+    })
   }, [diff, runtime])
 
   const statusColor = diff ? STATUS_COLORS[diff.status] ?? 'var(--text-2)' : 'var(--text-2)'
@@ -188,7 +219,7 @@ export function DiffView({
             <span>二进制文件，无法显示文本差异</span>
           </div>
         ) : null}
-        {diff?.truncated ? (
+        {diff?.truncated && !diff.binary ? (
           <div className="editor-banner">
             <FileWarning size={13} />
             文件较大，差异内容已截断

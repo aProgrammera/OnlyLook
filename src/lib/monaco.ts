@@ -24,6 +24,11 @@ export function prefetchMonaco(): void {
   void loadMonaco().catch(() => undefined)
 }
 
+/** Monaco 没加载过就不可能有缓存模型，直接跳过，避免为了失效缓存把编辑器拉进首屏。 */
+export function invalidateLoadedModels(paths: string[]): void {
+  loaded?.invalidateModels(paths)
+}
+
 export function setEditorTheme(theme: Theme): void {
   if (!loaded) return
   loaded.setEditorTheme(theme)

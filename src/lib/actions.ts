@@ -1,4 +1,6 @@
 import { useEditorStore } from '@/store/editor'
+import { api } from './api'
+import { setWorkspaceRoot, toRelative } from './path'
 import { useGitStore } from '@/store/git'
 import { useUiStore } from '@/store/ui'
 import { useWorkspaceStore } from '@/store/workspace'
@@ -9,6 +11,9 @@ export function syncWorkspace(): void {
   if (!workspace) return
   useEditorStore.getState().enterWorkspace(workspace.path)
   useGitStore.getState().resetForWorkspace()
+  // 面板里是旧工作区的路径和提交，不能留在新工作区的界面里。
+  useUiStore.getState().closeReferences()
+  useUiStore.getState().closeHistory()
 }
 
 export async function openWorkspaceWithSync(path: string): Promise<boolean> {
@@ -31,12 +36,11 @@ export async function chooseWorkspaceWithSync(): Promise<boolean> {
 
 export async function openDroppedWithSync(path: string): Promise<void> {
   try {
-    const result = await import('./api').then(({ api }) => api.workspace.openDropped(path))
+    const result = await api.workspace.openDropped(path)
     useWorkspaceStore.getState().applyWorkspace(result.workspace)
     syncWorkspace()
     useUiStore.getState().setMode('code')
     if (result.file) {
-      const { toRelative, setWorkspaceRoot } = await import('./path')
       setWorkspaceRoot(result.workspace.path)
       const relative = toRelative(result.file)
       if (relative) {
