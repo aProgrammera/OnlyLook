@@ -353,32 +353,39 @@ fn base_name(path: &str) -> String {
         .to_lowercase()
 }
 
-fn symbol_info(record: &FileRecord, file: &Arc<str>, symbol: &types::ParsedSymbol) -> SymbolInfo {
+fn symbol_info(
+    file: &Arc<str>,
+    language: &'static str,
+    package_name: Option<&Arc<str>>,
+    symbol: &types::ParsedSymbol,
+) -> SymbolInfo {
     SymbolInfo {
         name: symbol.name.clone(),
-        kind: symbol.kind.clone(),
+        kind: crate::types::static_kind(&symbol.kind),
         file: Arc::clone(file),
         line: symbol.line,
         column: symbol.column,
         end_line: symbol.end_line,
         end_column: symbol.end_column,
-        container: symbol.container.clone(),
-        signature: symbol.signature.clone(),
-        doc: symbol.doc.clone(),
-        language: record.parsed.language.clone(),
-        package_name: record.parsed.package_name.clone(),
+        container: symbol.container.as_deref().map(Box::from),
+        signature: Box::from(symbol.signature.as_str()),
+        doc: symbol.doc.as_deref().map(Box::from),
+        language,
+        package_name: package_name.cloned(),
         depth: symbol.depth,
     }
 }
 
-/// 解析结果转成符号表项；同一个文件的路径只分配一次。
+/// 解析结果转成符号表项；路径、语言、包名都按文件只算一次。
 fn build_symbols(record: &FileRecord) -> Vec<Arc<SymbolInfo>> {
     let file: Arc<str> = Arc::from(record.path.as_str());
+    let language = crate::types::static_language(&record.parsed.language);
+    let package_name: Option<Arc<str>> = record.parsed.package_name.as_deref().map(Arc::from);
     record
         .parsed
         .symbols
         .iter()
-        .map(|symbol| Arc::new(symbol_info(record, &file, symbol)))
+        .map(|symbol| Arc::new(symbol_info(&file, language, package_name.as_ref(), symbol)))
         .collect()
 }
 
@@ -411,7 +418,7 @@ fn insert_prebuilt(state: &mut IndexState, mut record: FileRecord) {
     for (name, parents) in &record.parsed.relations {
         let Some(symbol) = symbols
             .iter()
-            .find(|symbol| symbol.name == *name && is_type_kind(&symbol.kind))
+            .find(|symbol| symbol.name == *name && is_type_kind(symbol.kind))
         else {
             continue;
         };
@@ -420,7 +427,7 @@ fn insert_prebuilt(state: &mut IndexState, mut record: FileRecord) {
             name: name.clone(),
             line: symbol.line,
             column: symbol.column,
-            kind: symbol.kind.clone(),
+            kind: symbol.kind.to_string(),
         };
         for parent in parents {
             state.subtypes.entry(parent.clone()).or_default().push(link.clone());
@@ -763,10 +770,10 @@ fn location(symbol: &SymbolInfo) -> SymbolLocation {
         column: symbol.column,
         end_line: symbol.line,
         end_column: symbol.column + symbol.name.encode_utf16().count() as u32,
-        preview: symbol.signature.clone(),
-        kind: symbol.kind.clone(),
-        container: symbol.container.clone(),
-        signature: Some(symbol.signature.clone()),
+        preview: symbol.signature.to_string(),
+        kind: symbol.kind.to_string(),
+        container: symbol.container.as_deref().map(str::to_string),
+        signature: Some(symbol.signature.to_string()),
     }
 }
 
@@ -978,7 +985,7 @@ fn enclosing_type_name(record: &FileRecord, line: u32) -> Option<String> {
     record
         .symbols
         .iter()
-        .filter(|symbol| is_type_kind(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
+        .filter(|symbol| is_type_kind(symbol.kind) && symbol.line <= line && symbol.end_line >= line)
         .min_by_key(|symbol| symbol.end_line.saturating_sub(symbol.line))
         .map(|symbol| symbol.name.clone())
 }
@@ -994,7 +1001,7 @@ fn receiver_type(state: &IndexState, req: &DefinitionRequest) -> Option<String> 
     }
     let field = record.symbols.iter().find(|symbol| {
         symbol.name == *receiver
-            && matches!(symbol.kind.as_str(), "field" | "property" | "variable" | "constant")
+            && matches!(symbol.kind, "field" | "property" | "variable" | "constant")
     })?;
     type_from_signature(&field.signature, receiver)
 }
@@ -1024,10 +1031,10 @@ fn star_packages(record: &FileRecord) -> Vec<&str> {
 }
 
 fn bare_name(symbol: &SymbolInfo) -> bool {
-    is_type_kind(&symbol.kind)
+    is_type_kind(symbol.kind)
         || (symbol.container.is_none()
             && matches!(
-                symbol.kind.as_str(),
+                symbol.kind,
                 "function" | "procedure" | "constant" | "variable" | "method"
             ))
 }
@@ -1075,7 +1082,7 @@ fn type_symbols<'a>(state: &'a IndexState, type_name: &str) -> Vec<&'a SymbolInf
             symbols
                 .iter()
                 .map(|symbol| symbol.as_ref())
-                .filter(|symbol| is_type_kind(&symbol.kind))
+                .filter(|symbol| is_type_kind(symbol.kind))
                 .collect()
         })
         .unwrap_or_default()
@@ -1096,7 +1103,7 @@ fn visible_types<'a>(state: &'a IndexState, type_name: &str, from_file: &str) ->
                 let imported: Vec<&SymbolInfo> = symbols
                     .iter()
                     .map(|symbol| symbol.as_ref())
-                    .filter(|symbol| symbol.file.as_ref() == target && is_type_kind(&symbol.kind))
+                    .filter(|symbol| symbol.file.as_ref() == target && is_type_kind(symbol.kind))
                     .collect();
                 if !imported.is_empty() {
                     return imported;
@@ -1154,7 +1161,7 @@ fn visible_values<'a>(state: &'a IndexState, word: &str, from_file: &str) -> Vec
         .map(|symbol| symbol.as_ref())
         .filter(|symbol| {
             symbol.container.is_none()
-                && matches!(symbol.kind.as_str(), "function" | "procedure" | "constant" | "variable")
+                && matches!(symbol.kind, "function" | "procedure" | "constant" | "variable")
         })
         .collect();
     if values.is_empty() {
@@ -1254,7 +1261,7 @@ fn enclosing_type_names(record: &FileRecord, line: u32) -> Vec<String> {
         .symbols
         .iter()
         .map(|symbol| symbol.as_ref())
-        .filter(|symbol| is_type_kind(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
+        .filter(|symbol| is_type_kind(symbol.kind) && symbol.line <= line && symbol.end_line >= line)
         .collect();
     types.sort_by_key(|symbol| symbol.end_line.saturating_sub(symbol.line));
     types.into_iter().map(|symbol| symbol.name.clone()).collect()
@@ -1298,7 +1305,7 @@ fn in_scope_locations(record: &FileRecord, word: &str, line: u32) -> Vec<SymbolL
     if file_level.is_empty() {
         return Vec::new();
     }
-    let kind = file_level[0].kind.as_str();
+    let kind = file_level[0].kind;
     if file_level.len() == 1 || file_level.iter().all(|symbol| symbol.kind == kind) {
         let mut chosen: Vec<SymbolLocation> = file_level
             .iter()
@@ -1379,7 +1386,7 @@ fn type_named<'a>(state: &'a IndexState, file: &str, name: &str) -> Option<&'a S
     if let Some(local) = state.by_name.get(name).and_then(|symbols| {
         symbols
             .iter()
-            .find(|symbol| symbol.file.as_ref() == file && is_type_kind(&symbol.kind))
+            .find(|symbol| symbol.file.as_ref() == file && is_type_kind(symbol.kind))
     }) {
         return Some(local);
     }
@@ -1477,7 +1484,7 @@ fn enclosing_callable(record: &FileRecord, line: u32) -> Option<&SymbolInfo> {
         .symbols
         .iter()
         .map(|symbol| symbol.as_ref())
-        .filter(|symbol| is_callable(&symbol.kind) && symbol.line <= line && symbol.end_line >= line)
+        .filter(|symbol| is_callable(symbol.kind) && symbol.line <= line && symbol.end_line >= line)
         .min_by_key(|symbol| symbol.end_line.saturating_sub(symbol.line))
 }
 
@@ -1494,7 +1501,7 @@ pub fn call_focus(state: &IndexState, req: &DefinitionRequest) -> Option<CallFoc
     if let Some(item) = located.iter().find(|item| is_callable(&item.kind)) {
         if let Some(record) = state.files.get(&item.file) {
             if let Some(symbol) = record.symbols.iter().find(|symbol| {
-                symbol.name == word && symbol.line == item.line && is_callable(&symbol.kind)
+                symbol.name == word && symbol.line == item.line && is_callable(symbol.kind)
             }) {
                 return Some(CallFocus {
                     file: item.file.clone(),
@@ -1748,13 +1755,16 @@ pub fn hover(state: &IndexState, req: &DefinitionRequest) -> Option<HoverResult>
         .iter()
         .map(|symbol| symbol.as_ref())
         .find(|symbol| symbol.line == first.line && symbol.column == first.column);
-    let kind = parsed.map(|symbol| symbol.kind.as_str()).unwrap_or(first.kind.as_str());
-    let container = parsed.and_then(|symbol| symbol.container.clone()).or_else(|| first.container.clone());
+    let kind = parsed.map(|symbol| symbol.kind).unwrap_or(first.kind.as_str());
+    let container = parsed
+        .and_then(|symbol| symbol.container.as_deref())
+        .map(str::to_string)
+        .or_else(|| first.container.clone());
     let signature = parsed
-        .map(|symbol| symbol.signature.clone())
+        .map(|symbol| symbol.signature.to_string())
         .or_else(|| first.signature.clone())
         .unwrap_or_else(|| first.preview.clone());
-    let doc = parsed.and_then(|symbol| symbol.doc.clone());
+    let doc = parsed.and_then(|symbol| symbol.doc.as_deref()).map(str::to_string);
     let mut body = vec![format!(
         "**{kind}**{}",
         container

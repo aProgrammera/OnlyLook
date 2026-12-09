@@ -218,7 +218,7 @@ fn write_record(buffer: &mut Vec<u8>, record: &FileRecord) {
     put_u32(buffer, record.symbols.len() as u32);
     for symbol in &record.symbols {
         put_str(buffer, &symbol.name);
-        put_str(buffer, &symbol.kind);
+        put_str(buffer, symbol.kind);
         put_u32(buffer, symbol.line);
         put_u32(buffer, symbol.column);
         put_u32(buffer, symbol.end_line);
@@ -354,17 +354,17 @@ fn read_record(reader: &mut Reader) -> Option<(String, CachedFile)> {
     for _ in 0..symbol_count {
         symbols.push(Arc::new(SymbolInfo {
             name: reader.string()?,
-            kind: reader.string()?,
+            kind: crate::types::static_kind(&reader.string()?),
             file: Arc::clone(&file),
             line: reader.u32()?,
             column: reader.u32()?,
             end_line: reader.u32()?,
             end_column: reader.u32()?,
-            container: reader.opt_string()?,
-            signature: reader.string()?,
-            doc: reader.opt_string()?,
-            language: language.clone(),
-            package_name: package_name.clone(),
+            container: reader.opt_string()?.map(Box::from),
+            signature: reader.string()?.into_boxed_str(),
+            doc: reader.opt_string()?.map(Box::from),
+            language: crate::types::static_language(&language),
+            package_name: package_name.as_deref().map(Arc::from),
             depth: reader.u32()?,
         }));
     }
@@ -412,7 +412,7 @@ mod tests {
             },
             symbols: vec![Arc::new(SymbolInfo {
                 name: "calculate".into(),
-                kind: "method".into(),
+                kind: "method",
                 file: Arc::from("src/CostService.java"),
                 line: 12,
                 column: 5,
@@ -421,7 +421,7 @@ mod tests {
                 container: Some("CostService".into()),
                 signature: "BigDecimal calculate(Long id)".into(),
                 doc: Some("计算成本".into()),
-                language: "java".into(),
+                language: "java",
                 package_name: Some("com.example.cost".into()),
                 depth: 1,
             })],

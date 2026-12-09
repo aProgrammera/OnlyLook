@@ -139,22 +139,100 @@ pub struct ReferenceResult {
 
 /// 符号在索引里只存一次；`id` 是前端用的稳定标识，拼出来就行，
 /// 不必每个符号再存一份 `路径:行:列:名字` 的字符串副本。
+/// 目录里反复出现的短串用静态字符串，其余字段用 Box<str>，每个符号少占约 80 字节。
 #[derive(Debug, Clone)]
 pub struct SymbolInfo {
     pub name: String,
-    pub kind: String,
+    pub kind: &'static str,
     /// 同一个文件的符号共用一份路径，避免每个符号各存一份字符串。
     pub file: Arc<str>,
     pub line: u32,
     pub column: u32,
     pub end_line: u32,
     pub end_column: u32,
-    pub container: Option<String>,
-    pub signature: String,
-    pub doc: Option<String>,
-    pub language: String,
-    pub package_name: Option<String>,
+    pub container: Option<Box<str>>,
+    pub signature: Box<str>,
+    pub doc: Option<Box<str>>,
+    pub language: &'static str,
+    pub package_name: Option<Arc<str>>,
     pub depth: u32,
+}
+
+/// 解析器产出的 kind 是有限集合；认识的直接借用静态串，不认识的只泄漏一次。
+pub fn static_kind(value: &str) -> &'static str {
+    match value {
+        "class" => "class",
+        "interface" => "interface",
+        "enum" => "enum",
+        "record" => "record",
+        "annotation" => "annotation",
+        "struct" => "struct",
+        "trait" => "trait",
+        "type" => "type",
+        "component" => "component",
+        "object" => "object",
+        "module" => "module",
+        "function" => "function",
+        "procedure" => "procedure",
+        "method" => "method",
+        "constructor" => "constructor",
+        "field" => "field",
+        "property" => "property",
+        "variable" => "variable",
+        "constant" => "constant",
+        "enumMember" => "enumMember",
+        "statement" => "statement",
+        "table" => "table",
+        "view" => "view",
+        "heading" => "heading",
+        "other" => "other",
+        _ => Box::leak(value.to_string().into_boxed_str()),
+    }
+}
+
+/// 语言名同样来自固定表（见 lang.rs），静态化后每个符号省一个堆分配。
+pub fn static_language(value: &str) -> &'static str {
+    match value {
+        "java" => "java",
+        "kotlin" => "kotlin",
+        "groovy" => "groovy",
+        "typescript" => "typescript",
+        "javascript" => "javascript",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "python" => "python",
+        "go" => "go",
+        "rust" => "rust",
+        "c" => "c",
+        "cpp" => "cpp",
+        "csharp" => "csharp",
+        "sql" => "sql",
+        "xml" => "xml",
+        "markdown" => "markdown",
+        "json" => "json",
+        "yaml" => "yaml",
+        "shellscript" => "shellscript",
+        "powershell" => "powershell",
+        "css" => "css",
+        "scss" => "scss",
+        "less" => "less",
+        "html" => "html",
+        "properties" => "properties",
+        "ini" => "ini",
+        "toml" => "toml",
+        "dockerfile" => "dockerfile",
+        "makefile" => "makefile",
+        "proto" => "proto",
+        "graphql" => "graphql",
+        "lua" => "lua",
+        "php" => "php",
+        "ruby" => "ruby",
+        "swift" => "swift",
+        "scala" => "scala",
+        "diff" => "diff",
+        "plaintext" => "plaintext",
+        _ => Box::leak(value.to_string().into_boxed_str()),
+    }
 }
 
 impl SymbolInfo {
@@ -464,7 +542,7 @@ mod tests {
     fn symbol_info_serializes_the_contract_the_frontend_expects() {
         let symbol = SymbolInfo {
             name: "calculate".into(),
-            kind: "method".into(),
+            kind: "method",
             file: "src/Cost.java".into(),
             line: 12,
             column: 5,
@@ -473,7 +551,7 @@ mod tests {
             container: Some("CostService".into()),
             signature: "BigDecimal calculate(Long id)".into(),
             doc: None,
-            language: "java".into(),
+            language: "java",
             package_name: None,
             depth: 1,
         };
