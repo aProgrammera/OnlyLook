@@ -24,7 +24,7 @@ import { basename, toRelative } from './lib/path'
 import { isMac } from './lib/platform'
 import { useEditorStore } from './store/editor'
 import { takeGitStale, useGitStore, markGitStale } from './store/git'
-import { useUiStore } from './store/ui'
+import { useUiStore, zenModeJustToggled } from './store/ui'
 import { useWorkspaceStore } from './store/workspace'
 
 export default function App() {
@@ -46,6 +46,27 @@ export default function App() {
     applyTheme(theme)
     setEditorTheme(theme)
   }, [theme])
+
+  useEffect(() => {
+    // 用户用系统快捷键/绿灯退出全屏时，专注模式也跟着退出，不要留下没有标题栏的窗口。
+    const window = getCurrentWindow()
+    let unlisten: (() => void) | null = null
+    void window
+      .onResized(() => {
+        if (!useUiStore.getState().zenMode || zenModeJustToggled()) return
+        void window
+          .isFullscreen()
+          .then((fullscreen) => {
+            if (!fullscreen) useUiStore.getState().setZenMode(false)
+          })
+          .catch(() => undefined)
+      })
+      .then((fn) => {
+        unlisten = fn
+      })
+      .catch(() => undefined)
+    return () => unlisten?.()
+  }, [])
 
   useEffect(() => {
     // 专注模式是给代码用的；切到 Git 视图或关掉工作区就恢复常规布局。
@@ -198,11 +219,13 @@ export default function App() {
       const editor = useEditorStore.getState()
 
       if (
-        (isMac && event.altKey && event.metaKey && !event.shiftKey && lower === 'f') ||
+        // 按住 Option 时 event.key 在 macOS 会变成组合字符（Option+F = ƒ），必须看 code。
+        (isMac && event.altKey && event.metaKey && !event.shiftKey && event.code === 'KeyF') ||
         (!isMac && event.ctrlKey && event.shiftKey && key === 'F11')
       ) {
         event.preventDefault()
-        if (workspace) ui.toggleZenMode()
+        // 这个监听只注册一次，不能闭包捕获首帧的 workspace（那时还是 null）。
+        if (useWorkspaceStore.getState().workspace) ui.toggleZenMode()
         return
       }
 
@@ -225,7 +248,7 @@ export default function App() {
         return
       }
 
-      if (event.ctrlKey && !event.metaKey && lower === 'h') {
+      if (event.ctrlKey && !event.metaKey && event.code === 'KeyH') {
         event.preventDefault()
         if (event.altKey) executeCommand('call-hierarchy')
         else if (event.shiftKey) executeCommand('selection-history')
@@ -233,7 +256,7 @@ export default function App() {
         return
       }
 
-      if (event.altKey && lower === 'z') {
+      if (event.altKey && event.code === 'KeyZ') {
         event.preventDefault()
         executeCommand('toggle-word-wrap')
         return

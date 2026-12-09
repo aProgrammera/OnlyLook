@@ -126,6 +126,12 @@ let searchRequestId = 0
 let toastId = 0
 // 进专注模式前窗口本来就是全屏的话，退出时不要把它踢出全屏。
 let zenWasFullscreen = false
+// 刚切换过全屏的 1.5 秒内不信任 isFullscreen()，动画过程中读到的还是旧状态。
+let zenToggledAt = 0
+
+export function zenModeJustToggled(): boolean {
+  return Date.now() - zenToggledAt < 1500
+}
 
 function syncWindowFullscreen(next: boolean): void {
   try {
@@ -196,12 +202,14 @@ export const useUiStore = create<UiState>((set, get) => ({
   setMode: (mode) => set({ mode, searchOpen: false }),
   toggleZenMode: () => {
     const zen = !get().zenMode
+    zenToggledAt = Date.now()
     set({ zenMode: zen })
     syncWindowFullscreen(zen)
     if (zen) get().showToast('专注模式：Esc 退出', 'info')
   },
   setZenMode: (zen) => {
     if (get().zenMode === zen) return
+    zenToggledAt = Date.now()
     set({ zenMode: zen })
     syncWindowFullscreen(zen)
   },
